@@ -1,5 +1,3 @@
-using System;
-
 namespace IdempotencyEngine.Domain.Entities;
 
 public record IncidentVariant(
@@ -9,7 +7,7 @@ public record IncidentVariant(
     float[] ContextEmbedding,
     string EmbeddingModel,
     string ContextJson,
-    string? ContextSample,
+    string ContextSample,
     string Status,
     bool Verified,
     bool MergedByEmbedding,

@@ -1,14 +1,10 @@
-using System;
-
 namespace IdempotencyEngine.Domain.Entities;
 
 public record VariantSolution(
     Guid Id,
     Guid VariantId,
-    string SolutionText,
-    string? PatchContent,
-    string? SolutionType,
-    double? ConfidenceScore,
+    string Text,
+    string? RecordedBy,
     bool Verified,
     DateTimeOffset RecordedAt,
     DateTimeOffset? SupersededAt,

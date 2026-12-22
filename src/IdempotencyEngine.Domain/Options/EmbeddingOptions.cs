@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace IdempotencyEngine.Domain.Options;
 
 /// <summary>
@@ -5,18 +7,28 @@ namespace IdempotencyEngine.Domain.Options;
 /// </summary>
 public class EmbeddingOptions
 {
-    /// <summary>
-    /// Identifier of the embedding model (defaults to 'all-MiniLM-L6-v2').
-    /// </summary>
+    [Required]
+    [MinLength(1)]
     public string ModelId { get; set; } = "all-MiniLM-L6-v2";
 
-    /// <summary>
-    /// Vector dimensions produced by the model (defaults to 384).
-    /// </summary>
+    [Range(1, 4096)]
     public int Dimensions { get; set; } = 384;
 
+    [Required]
+    [MinLength(1)]
+    public string ModelPath { get; set; } = "Models/all-MiniLM-L6-v2.onnx";
+
+    [Required]
+    [MinLength(1)]
+    public string VocabPath { get; set; } = "Models/vocab.txt";
+
+    [Range(3, 512)]
+    public int MaxTokens { get; set; } = 128;
+
     /// <summary>
-    /// Path to the ONNX model file on disk.
+    /// Most model passes per text. Input past this many windows is ignored (and logged), which bounds
+    /// the cost of one request; 8 windows of 128 tokens cover about 1,000 tokens.
     /// </summary>
-    public string ModelPath { get; set; } = "models/all-MiniLM-L6-v2.onnx";
+    [Range(1, 64)]
+    public int MaxWindows { get; set; } = 8;
 }

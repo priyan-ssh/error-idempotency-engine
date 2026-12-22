@@ -38,17 +38,14 @@ public class MigrationRunner : IMigrationRunner
         _logger.LogInformation("Starting database migrations.");
         try
         {
-            var scriptsPath = Path.Combine(AppContext.BaseDirectory, "migrations");
-            if (!Directory.Exists(scriptsPath))
-            {
-                scriptsPath = Path.Combine(Directory.GetCurrentDirectory(), "migrations");
-            }
-
             EnsureDatabase.For.PostgresqlDatabase(connectionString);
 
             var upgrader = DeployChanges.To
                 .PostgresqlDatabase(connectionString)
-                .WithScriptsFromFileSystem(scriptsPath)
+                .WithScriptsEmbeddedInAssembly(
+                    typeof(MigrationRunner).Assembly,
+                    scriptName => scriptName.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
+                .WithTransactionPerScript()
                 .LogToConsole()
                 .Build();
 

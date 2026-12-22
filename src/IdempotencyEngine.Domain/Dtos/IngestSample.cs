@@ -1,19 +1,19 @@
 using System.ComponentModel.DataAnnotations;
+using IdempotencyEngine.Domain.Constants;
 
 namespace IdempotencyEngine.Domain.Dtos;
 
 public record IngestSample(
-    [Required(ErrorMessage = "EventId is required.")]
+    [Required(ErrorMessage = ValidationMessages.EventIdIsRequired)]
+    [MaxLength(InputLimits.MaxEventIdLength, ErrorMessage = ValidationMessages.EventIdTooLong)]
     string EventId,
 
-    [Required(ErrorMessage = "RawText is required.")]
+    [Required(ErrorMessage = ValidationMessages.RawTextIsRequired)]
+    [StringLength(8192, MinimumLength = 1, ErrorMessage = ValidationMessages.RawTextLengthExceeded)]
     string RawText,
-
-    string? Kind = null,
-    string? Domain = null,
 
     IReadOnlyDictionary<string, object>? Context = null,
 
-    [Range(1, long.MaxValue, ErrorMessage = "CollapsedCount must be at least 1.")]
+    [Range(1, long.MaxValue, ErrorMessage = ValidationMessages.CollapsedCountMustBeAtLeastOne)]
     long CollapsedCount = 1
 );

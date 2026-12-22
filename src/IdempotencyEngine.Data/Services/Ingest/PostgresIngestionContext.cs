@@ -1,6 +1,6 @@
+using Dapper;
 using IdempotencyEngine.Domain.Entities;
 using IdempotencyEngine.Domain.Interfaces;
-using Dapper;
 using Npgsql;
 
 namespace IdempotencyEngine.Data.Services.Ingest;
@@ -19,12 +19,6 @@ public class PostgresIngestionContext : IIngestionTransactionContext
         _tx = tx ?? throw new ArgumentNullException(nameof(tx));
     }
 
-    /// <summary>
-    /// Attempts to acquire a PostgreSQL advisory lock for the current transaction using the provided lock key.
-    /// </summary>
-    /// <param name="lockKey"></param>
-    /// <param name="ct"></param>
-    /// <returns>True if the lock was acquired, false otherwise</returns>
     public async Task<bool> TryAcquireAdvisoryXactLockAsync(string lockKey, CancellationToken ct)
     {
         const string sql = "SELECT pg_try_advisory_xact_lock(hashtextextended(@LockKey, 0));";
@@ -32,12 +26,6 @@ public class PostgresIngestionContext : IIngestionTransactionContext
         return await _conn.QuerySingleAsync<bool>(cmd).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Attempts to claim an ingest event by inserting its event ID into the ProcessedIngests table.
-    /// </summary>
-    /// <param name="eventId"></param>
-    /// <param name="ct"></param>
-    /// <returns>The claimed event ID if successful, null otherwise</returns>
     public async Task<string?> TryClaimIngestEventAsync(string eventId, CancellationToken ct)
     {
         const string sql = @"
@@ -50,13 +38,6 @@ public class PostgresIngestionContext : IIngestionTransactionContext
         return await _conn.QuerySingleOrDefaultAsync<string?>(cmd).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Increments the occurrence count of a specific incident variant and updates its last seen timestamp.
-    /// </summary>
-    /// <param name="variantId"></param>
-    /// <param name="count"></param>
-    /// <param name="mergedByEmbedding"></param>
-    /// <param name="ct"></param>
     public async Task IncrementVariantOccurrenceCountAsync(Guid variantId, long count, bool mergedByEmbedding, CancellationToken ct)
     {
         const string sql = @"
@@ -70,12 +51,6 @@ public class PostgresIngestionContext : IIngestionTransactionContext
         await _conn.ExecuteAsync(cmd).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Inserts a new incident anchor into the ProcessedIncidents table if it does not already exist, based on its unique shape and version.
-    /// </summary>
-    /// <param name="incident"></param>
-    /// <param name="ct"></param>
-    /// <returns>A tuple containing the incident ID and a boolean indicating if it was newly inserted</returns>
     public async Task<(Guid Id, bool IsNew)> InsertAnchorIfNotExistsAsync(ProcessedIncident incident, CancellationToken ct)
     {
         const string insertSql = @"
@@ -88,20 +63,19 @@ public class PostgresIngestionContext : IIngestionTransactionContext
             insertSql,
             new
             {
-                Id = incident.Id,
-                Kind = incident.Kind,
-                Domain = incident.Domain,
-                ShapeHash = incident.ShapeHash,
-                ShapeVersion = incident.ShapeVersion,
-                ShapeTemplate = incident.ShapeTemplate,
-                Origin = incident.Origin,
-                ErrorEmbedding = incident.ErrorEmbedding,
-                EmbeddingModel = incident.EmbeddingModel
+                incident.Id,
+                incident.Kind,
+                incident.Domain,
+                incident.ShapeHash,
+                incident.ShapeVersion,
+                incident.ShapeTemplate,
+                incident.Origin,
+                incident.ErrorEmbedding,
+                incident.EmbeddingModel
             },
             transaction: _tx,
             commandTimeout: 5,
-            cancellationToken: ct
-        );
+            cancellationToken: ct);
 
         var returnedId = await _conn.QuerySingleOrDefaultAsync<Guid?>(cmd).ConfigureAwait(false);
         if (returnedId.HasValue && returnedId.Value != Guid.Empty)
@@ -115,45 +89,30 @@ public class PostgresIngestionContext : IIngestionTransactionContext
 
         var selectCmd = new CommandDefinition(
             selectSql,
-            new { Kind = incident.Kind, Domain = incident.Domain, ShapeHash = incident.ShapeHash, ShapeVersion = incident.ShapeVersion },
+            new { incident.Kind, incident.Domain, incident.ShapeHash, incident.ShapeVersion },
             transaction: _tx,
             commandTimeout: 5,
-            cancellationToken: ct
-        );
+            cancellationToken: ct);
 
         var existingId = await _conn.QuerySingleAsync<Guid>(selectCmd).ConfigureAwait(false);
         return (existingId, false);
     }
 
-    /// <summary>
-    /// Attempts to recheck an incident variant by its associated incident ID and context fingerprint, returning the variant ID if found.
-    /// </summary>
-    /// <param name="incidentId"></param>
-    /// <param name="fingerprint"></param>
-    /// <param name="ct"></param>
-    /// <returns>The variant ID if found, null otherwise</returns>
     public async Task<Guid?> RecheckVariantByFingerprintAsync(Guid incidentId, string fingerprint, CancellationToken ct)
     {
         const string sql = @"
-            SELECT id FROM IncidentVariants
+            SELECT variant_id
+            FROM VariantFingerprints
             WHERE incident_id = @IncidentId AND context_fingerprint = @Fingerprint;";
 
         var cmd = new CommandDefinition(sql, new { IncidentId = incidentId, Fingerprint = fingerprint }, transaction: _tx, commandTimeout: 5, cancellationToken: ct);
         return await _conn.QuerySingleOrDefaultAsync<Guid?>(cmd).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Finds the nearest incident variant to a given context embedding using KNN search.
-    /// </summary>
-    /// <param name="incidentId"></param>
-    /// <param name="contextEmbedding"></param>
-    /// <param name="embeddingModel"></param>
-    /// <param name="ct"></param>
-    /// <returns>The nearest variant result if found, null otherwise</returns>
     public async Task<VariantKNNResult?> FindNearestVariantKnnAsync(Guid incidentId, float[] contextEmbedding, string embeddingModel, CancellationToken ct)
     {
         const string sql = @"
-            SELECT id AS VariantId, (context_embedding <=> @Vector::vector) AS Distance
+            SELECT id AS VariantId, incident_id AS IncidentId, (context_embedding <=> @Vector::vector) AS Distance
             FROM IncidentVariants
             WHERE incident_id = @IncidentId AND embedding_model = @EmbeddingModel
             ORDER BY context_embedding <=> @Vector::vector ASC
@@ -164,18 +123,11 @@ public class PostgresIngestionContext : IIngestionTransactionContext
             new { IncidentId = incidentId, Vector = contextEmbedding, EmbeddingModel = embeddingModel },
             transaction: _tx,
             commandTimeout: 5,
-            cancellationToken: ct
-        );
+            cancellationToken: ct);
 
         return await _conn.QuerySingleOrDefaultAsync<VariantKNNResult>(cmd).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Inserts a new incident variant into the IncidentVariants table.
-    /// </summary>
-    /// <param name="variant"></param>
-    /// <param name="ct"></param>
-    /// <returns></returns>
     public async Task InsertVariantAsync(IncidentVariant variant, CancellationToken ct)
     {
         const string sql = @"
@@ -194,26 +146,67 @@ public class PostgresIngestionContext : IIngestionTransactionContext
             sql,
             new
             {
-                Id = variant.Id,
-                IncidentId = variant.IncidentId,
-                ContextFingerprint = variant.ContextFingerprint,
-                ContextEmbedding = variant.ContextEmbedding,
-                EmbeddingModel = variant.EmbeddingModel,
-                ContextJson = variant.ContextJson,
-                ContextSample = variant.ContextSample,
-                Status = variant.Status,
-                Verified = variant.Verified,
-                MergedByEmbedding = variant.MergedByEmbedding,
-                OccurrenceCount = variant.OccurrenceCount,
-                Version = variant.Version,
-                FirstSeenAt = variant.FirstSeenAt,
-                LastSeenAt = variant.LastSeenAt
+                variant.Id,
+                variant.IncidentId,
+                variant.ContextFingerprint,
+                variant.ContextEmbedding,
+                variant.EmbeddingModel,
+                variant.ContextJson,
+                variant.ContextSample,
+                variant.Status,
+                variant.Verified,
+                variant.MergedByEmbedding,
+                variant.OccurrenceCount,
+                variant.Version,
+                variant.FirstSeenAt,
+                variant.LastSeenAt
             },
             transaction: _tx,
             commandTimeout: 5,
-            cancellationToken: ct
-        );
+            cancellationToken: ct);
 
+        await _conn.ExecuteAsync(cmd).ConfigureAwait(false);
+    }
+
+    public async Task InsertVariantFingerprintAsync(
+        Guid incidentId,
+        string contextFingerprint,
+        Guid variantId,
+        bool merged,
+        double? distance,
+        CancellationToken ct)
+    {
+        const string sql = @"
+            INSERT INTO VariantFingerprints (incident_id, context_fingerprint, variant_id, merged, distance)
+            VALUES (@IncidentId, @ContextFingerprint, @VariantId, @Merged, @Distance)
+            ON CONFLICT (incident_id, context_fingerprint) DO NOTHING;";
+
+        var cmd = new CommandDefinition(
+            sql,
+            new
+            {
+                IncidentId = incidentId,
+                ContextFingerprint = contextFingerprint,
+                VariantId = variantId,
+                Merged = merged,
+                Distance = distance
+            },
+            transaction: _tx,
+            commandTimeout: 5,
+            cancellationToken: ct);
+
+        await _conn.ExecuteAsync(cmd).ConfigureAwait(false);
+    }
+
+    public async Task NotifyAnchorCreatedAsync(Guid anchorId, CancellationToken ct)
+    {
+        const string sql = "SELECT pg_notify('anchor_created', @AnchorId);";
+        var cmd = new CommandDefinition(
+            sql,
+            new { AnchorId = anchorId.ToString() },
+            transaction: _tx,
+            commandTimeout: 5,
+            cancellationToken: ct);
         await _conn.ExecuteAsync(cmd).ConfigureAwait(false);
     }
 }

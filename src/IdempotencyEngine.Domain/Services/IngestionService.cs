@@ -1,4 +1,4 @@
-using System.Text.Json;
+using IdempotencyEngine.Domain.Constants;
 using IdempotencyEngine.Domain.Dtos;
 using IdempotencyEngine.Domain.Entities;
 using IdempotencyEngine.Domain.Exceptions;
@@ -14,12 +14,16 @@ namespace IdempotencyEngine.Domain.Services;
 /// <summary>
 /// Implements the core ingestion domain service orchestration covering Cases A, B, and C,
 /// peek-before-embed, idempotency gating, deterministic sample ordering, advisory locking,
-/// and KNN variant thresholding per distinct (Kind, Domain, ShapeHash, ShapeVersion) group.
+/// canonical context embedding, fingerprint-to-variant mapping, and per-sample outcomes.
 /// </summary>
 public class IngestionService : IIngestionService
 {
+    private static readonly HashSet<string> AllowedKinds = new(StringComparer.Ordinal) { "error", "problem", "decision" };
+    private static readonly HashSet<string> AllowedOrigins = new(StringComparer.Ordinal) { "watcher", "agent", "human", "dashboard" };
+
     private readonly IIncidentReadRepository _incidentReadRepo;
     private readonly IVariantReadRepository _variantReadRepo;
+    private readonly IDomainRegistry _domainRegistry;
     private readonly ITransactionHelper _transactionHelper;
     private readonly ITextNormalizer _textNormalizer;
     private readonly IFingerprintGenerator _fingerprintGenerator;
@@ -28,21 +32,10 @@ public class IngestionService : IIngestionService
     private readonly ILogger<IngestionService> _logger;
     private readonly IngestionOptions _options;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="IngestionService"/> class with required repositories, helpers, and providers.
-    /// </summary>
-    /// <param name="incidentReadRepo">The incident read repository.</param>
-    /// <param name="variantReadRepo">The variant read repository.</param>
-    /// <param name="transactionHelper">The transaction and locking helper.</param>
-    /// <param name="textNormalizer">The text normalization utility for shape generation.</param>
-    /// <param name="fingerprintGenerator">The context fingerprint generator.</param>
-    /// <param name="hasher">The hashing utility for shape hashes.</param>
-    /// <param name="embeddingProvider">The embedding generation provider.</param>
-    /// <param name="logger">The logger instance.</param>
-    /// <param name="options">The ingestion options configuration.</param>
     public IngestionService(
         IIncidentReadRepository incidentReadRepo,
         IVariantReadRepository variantReadRepo,
+        IDomainRegistry domainRegistry,
         ITransactionHelper transactionHelper,
         ITextNormalizer textNormalizer,
         IFingerprintGenerator fingerprintGenerator,
@@ -53,6 +46,7 @@ public class IngestionService : IIngestionService
     {
         _incidentReadRepo = incidentReadRepo;
         _variantReadRepo = variantReadRepo;
+        _domainRegistry = domainRegistry;
         _transactionHelper = transactionHelper;
         _textNormalizer = textNormalizer;
         _fingerprintGenerator = fingerprintGenerator;
@@ -62,58 +56,83 @@ public class IngestionService : IIngestionService
         _options = options?.Value ?? new IngestionOptions();
     }
 
-    /// <summary>
-    /// Ingests a batch of error samples, grouping by composite keys, performing peek-before-embed,
-    /// acquiring advisory locks when necessary, and processing transactionally.
-    /// </summary>
-    /// <param name="request">The batch ingestion request containing samples.</param>
-    /// <param name="ct">The cancellation token.</param>
-    /// <returns>The ingestion result containing status, resolved anchor ID, and processed count.</returns>
     public async Task<IngestResult> IngestBatchAsync(IngestBatchRequest request, CancellationToken ct = default)
     {
-        if (request.Samples == null || request.Samples.Count == 0)
+        ValidateRequest(request);
+
+        var kind = request.Kind!;
+        var domain = request.Domain!;
+        var origin = request.Origin!;
+        var batchId = !string.IsNullOrWhiteSpace(request.BatchId) ? request.BatchId : Guid.NewGuid().ToString("N");
+
+        var domainItem = await _domainRegistry.GetDomainAsync(domain, ct).ConfigureAwait(false);
+        if (domainItem == null)
         {
-            return new IngestResult(true, Guid.Empty, 0);
+            var validDomains = await _incidentReadRepo.GetValidDomainsAsync(ct).ConfigureAwait(false);
+            throw new UnknownDomainException(domain, validDomains);
         }
 
-        var batchId = !string.IsNullOrWhiteSpace(request.BatchId) ? request.BatchId : Guid.NewGuid().ToString("N");
-        var defaultKind = request.Kind ?? "error";
-        var defaultDomain = request.Domain ?? "default";
-        var origin = request.Origin;
-        var defaultShapeVersion = request.ShapeVersion ?? "v1";
+        var shapeVersion = domainItem.ShapeVersion;
+        if (!string.IsNullOrWhiteSpace(request.ShapeVersion) &&
+            !string.Equals(request.ShapeVersion, shapeVersion, StringComparison.Ordinal))
+        {
+            _logger.LogInformation(
+                "Client shape_version '{ClientShapeVersion}' differs from domain '{Domain}' shape_version '{DomainShapeVersion}'; using domain version.",
+                request.ShapeVersion,
+                domain,
+                shapeVersion);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.RulesHash) &&
+            !string.Equals(request.RulesHash, _textNormalizer.RulesHash, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "Rules hash drift detected for Domain={Domain}: client={ClientRulesHash}, server={ServerRulesHash}. Server rules win.",
+                domain,
+                request.RulesHash,
+                _textNormalizer.RulesHash);
+        }
 
         _logger.LogInformation("Processing Ingestion Batch [BatchId: {BatchId}] with {SampleCount} samples.", batchId, request.Samples.Count);
 
-        var compositeGroups = new Dictionary<string, (string Kind, string Domain, string ShapeVersion, string ShapeTemplate, string ShapeHash, List<IngestSample> Samples)>();
+        var compositeGroups = new Dictionary<string, (string ShapeTemplate, string ShapeHash, List<(int Index, IngestSample Sample, string ContextCanonical, string ContextFingerprint)> Samples)>(StringComparer.Ordinal);
 
-        foreach (var sample in request.Samples)
+        long batchChars = 0;
+        for (int i = 0; i < request.Samples.Count; i++)
         {
-            var kind = sample.Kind ?? defaultKind;
-            var domain = sample.Domain ?? defaultDomain;
-            var shapeVersion = defaultShapeVersion;
-
+            var sample = request.Samples[i];
             var shapeTemplate = _textNormalizer.Normalize(sample.RawText);
             var shapeHash = _hasher.ComputeSha256(shapeTemplate);
-
             var groupKey = $"{kind}:{domain}:{shapeHash}:{shapeVersion}";
 
-            if (!compositeGroups.ContainsKey(groupKey))
+            var ctxDict = sample.Context != null ? new Dictionary<string, object>(sample.Context) : new Dictionary<string, object>();
+            var (contextCanonical, contextFingerprint) = _fingerprintGenerator.ComputeCanonicalAndFingerprint(ctxDict);
+            if (contextCanonical.Length > InputLimits.MaxContextLength)
             {
-                compositeGroups[groupKey] = (kind, domain, shapeVersion, shapeTemplate, shapeHash, new List<IngestSample>());
+                throw new DomainValidationException($"Sample[{i}]: {ValidationMessages.ContextTooLong}");
             }
-            compositeGroups[groupKey].Samples.Add(sample);
+
+            batchChars += sample.RawText.Length + contextCanonical.Length;
+            if (batchChars > InputLimits.MaxBatchChars)
+            {
+                throw new DomainValidationException(ValidationMessages.BatchTooLarge);
+            }
+
+            if (!compositeGroups.TryGetValue(groupKey, out var group))
+            {
+                group = (shapeTemplate, shapeHash, new List<(int, IngestSample, string, string)>());
+                compositeGroups[groupKey] = group;
+            }
+            group.Samples.Add((i, sample, contextCanonical, contextFingerprint));
         }
 
-        Guid lastResolvedAnchorId = Guid.Empty;
-        bool lastIsNewAnchor = false;
+        Guid? lastResolvedAnchorId = null;
         int totalProcessedCount = 0;
+        var orderedSampleResults = new IngestSampleResult[request.Samples.Count];
 
         // Process each distinct composite group independently, sorted deterministically by groupKey (Rule 02)
         foreach (var (groupKey, group) in compositeGroups.OrderBy(g => g.Key, StringComparer.Ordinal))
         {
-            var kind = group.Kind;
-            var domain = group.Domain;
-            var shapeVersion = group.ShapeVersion;
             var batchShapeTemplate = group.ShapeTemplate;
             var shapeHash = group.ShapeHash;
             var batchSamples = group.Samples;
@@ -121,222 +140,296 @@ public class IngestionService : IIngestionService
             var anchor = await _incidentReadRepo.GetIncidentByShapeAsync(kind, domain, shapeHash, shapeVersion, ct).ConfigureAwait(false);
             var anchorExists = anchor != null;
 
-            var samplePeekResults = new List<(IngestSample Sample, string ContextFingerprint, string ContextJson, Guid? ExistingVariantId)>();
+            IReadOnlyDictionary<string, Guid> existingByFp = anchorExists
+                ? await _variantReadRepo.GetVariantIdsByFingerprintsAsync(
+                    anchor!.Id,
+                    batchSamples.Select(p => p.ContextFingerprint),
+                    ct).ConfigureAwait(false)
+                : new Dictionary<string, Guid>(StringComparer.Ordinal);
 
-            foreach (var sample in batchSamples)
-            {
-                var ctxDict = sample.Context != null ? new Dictionary<string, object>(sample.Context) : new Dictionary<string, object>();
-                var contextFingerprint = _fingerprintGenerator.ComputeContextFingerprint(ctxDict);
-                var contextJson = JsonSerializer.Serialize(ctxDict);
-
-                Guid? existingVariantId = null;
-                if (anchorExists)
-                {
-                    var variant = await _variantReadRepo.GetVariantByFingerprintAsync(anchor!.Id, new[] { contextFingerprint }, ct).ConfigureAwait(false);
-                    existingVariantId = variant?.Id;
-                }
-
-                samplePeekResults.Add((sample, contextFingerprint, contextJson, existingVariantId));
-            }
-
-            var preparedSamples = samplePeekResults
+            var preparedSamples = batchSamples
+                .Select(p => new PreparedSampleItem(
+                    p.Index,
+                    p.Sample,
+                    p.ContextFingerprint,
+                    p.ContextCanonical,
+                    existingByFp.TryGetValue(p.ContextFingerprint, out var vId) ? vId : null))
                 .OrderBy(s => s.ContextFingerprint, StringComparer.Ordinal)
                 .ToList();
 
             bool allVariantsHit = anchorExists && preparedSamples.All(s => s.ExistingVariantId.HasValue);
             float[]? errorEmbedding = null;
-            var missingContextEmbeddings = new Dictionary<string, float[]>();
+            var missingContextEmbeddings = new Dictionary<string, float[]>(StringComparer.Ordinal);
 
             if (!allVariantsHit)
             {
                 if (!anchorExists)
                 {
                     _logger.LogInformation("Case C: Anchor missing for Kind={Kind}, Domain={Domain}, ShapeHash={ShapeHash}. Computing embeddings.", kind, domain, shapeHash);
-                    errorEmbedding = await _embeddingProvider.GenerateEmbeddingAsync(batchShapeTemplate, ct).ConfigureAwait(false);
                 }
                 else
                 {
-                    _logger.LogInformation("Case B: Anchor exists for Kind={Kind}, Domain={Domain}, ShapeHash={ShapeHash}, but some variants missed.", kind, domain, shapeHash);
+                    _logger.LogInformation("Case B: Anchor exists for Kind={Kind}, Domain={Domain}, ShapeHash={ShapeHash}, but some variants missed. Computing missing context embeddings.", kind, domain, shapeHash);
                 }
 
-                foreach (var s in preparedSamples.Where(s => !s.ExistingVariantId.HasValue))
-                {
-                    if (!missingContextEmbeddings.ContainsKey(s.ContextFingerprint))
-                    {
-                        var sampleText = $"{s.Sample.RawText} {s.ContextJson}";
-                        var ctxEmb = await _embeddingProvider.GenerateEmbeddingAsync(sampleText, ct).ConfigureAwait(false);
-                        missingContextEmbeddings[s.ContextFingerprint] = ctxEmb;
-                    }
-                }
+                (errorEmbedding, missingContextEmbeddings) = await ResolveMissingEmbeddingsAsync(
+                    anchorExists, batchShapeTemplate, preparedSamples, ct
+                ).ConfigureAwait(false);
             }
             else
             {
                 _logger.LogDebug("Case A: All fingerprints hit for Group={GroupKey}. Zero embedding calls required.", groupKey);
             }
 
-            var lockKey = AdvisoryLockKey.Format(kind, domain, shapeHash, shapeVersion);
-            var budgetMs = _options.LockBudgetMs > 0 ? _options.LockBudgetMs : 2000;
-            var deadline = DateTime.UtcNow.AddMilliseconds(budgetMs);
-            bool acquired = false;
-            Guid resolvedAnchorId = Guid.Empty;
+            Guid? resolvedAnchorId = null;
             bool isNewAnchor = false;
             int processedCount = 0;
+            IReadOnlyList<(int OriginalIndex, IngestSampleResult Result)> groupSampleResults = Array.Empty<(int, IngestSampleResult)>();
 
-            while (DateTime.UtcNow < deadline && !acquired)
+            if (allVariantsHit)
             {
-                try
-                {
-                    if (allVariantsHit)
-                    {
-                        var caseAResult = await _transactionHelper.ExecuteInTransactionAsync(
-                            ctx => ProcessCaseAAsync(ctx, anchor!.Id, preparedSamples, ct),
-                            ct
-                        ).ConfigureAwait(false);
+                var zeroLockParams = new ZeroLockUpdateIngestionParameters(anchor!.Id, preparedSamples);
+                var caseAResult = await _transactionHelper.ExecuteInTransactionAsync(
+                    ctx => UpdateExistingIncidentsOnAllVariantsHitAsync(ctx, zeroLockParams, ct),
+                    ct
+                ).ConfigureAwait(false);
 
-                        resolvedAnchorId = caseAResult.AnchorId;
-                        processedCount = caseAResult.ProcessedCount;
+                resolvedAnchorId = caseAResult.AnchorId;
+                processedCount = caseAResult.ProcessedCount;
+                groupSampleResults = caseAResult.Results;
+            }
+            else
+            {
+                var lockKey = AdvisoryLockKey.Format(kind, domain, shapeHash, shapeVersion);
+                var budgetMs = _options.LockBudgetMs > 0 ? _options.LockBudgetMs : 2000;
+                var deadline = DateTime.UtcNow.AddMilliseconds(budgetMs);
+                bool acquired = false;
+
+                var lockedParams = new LockedIngestionParameters(
+                    anchor?.Id,
+                    kind, domain, shapeHash, shapeVersion, batchShapeTemplate,
+                    origin, errorEmbedding, preparedSamples, missingContextEmbeddings
+                );
+
+                while (DateTime.UtcNow < deadline && !acquired)
+                {
+                    acquired = await _transactionHelper.ExecuteInTransactionAsync(
+                        async ctx =>
+                        {
+                            var lockAcquired = await ctx.TryAcquireAdvisoryXactLockAsync(lockKey, ct).ConfigureAwait(false);
+                            if (!lockAcquired)
+                            {
+                                return false;
+                            }
+
+                            var lockedResult = await RegisterNewVariantsUnderLockAsync(
+                                ctx, lockedParams, ct
+                            ).ConfigureAwait(false);
+
+                            resolvedAnchorId = lockedResult.AnchorId;
+                            isNewAnchor = lockedResult.IsNewAnchor;
+                            processedCount = lockedResult.ProcessedCount;
+                            groupSampleResults = lockedResult.Results;
+                            return true;
+                        },
+                        ct
+                    ).ConfigureAwait(false);
+
+                    if (acquired || DateTime.UtcNow >= deadline)
+                    {
                         break;
                     }
-                    else
-                    {
-                        acquired = await _transactionHelper.ExecuteInTransactionAsync(
-                            async ctx =>
-                            {
-                                var lockAcquired = await ctx.TryAcquireAdvisoryXactLockAsync(lockKey, ct).ConfigureAwait(false);
-                                if (!lockAcquired) return false;
 
-                                var caseBResult = await ProcessCaseBCAsync(
-                                    ctx, kind, domain, shapeHash, shapeVersion, batchShapeTemplate,
-                                    origin, errorEmbedding, preparedSamples, missingContextEmbeddings, ct
-                                ).ConfigureAwait(false);
-
-                                resolvedAnchorId = caseBResult.AnchorId;
-                                isNewAnchor = caseBResult.IsNewAnchor;
-                                processedCount = caseBResult.ProcessedCount;
-                                return true;
-                            },
-                            ct
-                        ).ConfigureAwait(false);
-
-                        if (acquired)
-                        {
-                            break;
-                        }
-                    }
+                    var baseInterval = _options.LockRetryIntervalMs > 0 ? _options.LockRetryIntervalMs : 50;
+                    var maxJitter = _options.LockRetryJitterMs >= 0 ? _options.LockRetryJitterMs : 25;
+                    var jitter = maxJitter > 0 ? Random.Shared.Next(0, maxJitter + 1) : 0;
+                    await Task.Delay(baseInterval + jitter, ct).ConfigureAwait(false);
                 }
-                catch (Exception) when (!allVariantsHit)
+
+                if (!acquired)
                 {
-                    // Lock contention or retryable failure; wait with jitter and retry
-                    var jitter = Random.Shared.Next(0, _options.LockRetryJitterMs > 0 ? _options.LockRetryJitterMs : 25);
-                    var delay = (_options.LockRetryIntervalMs > 0 ? _options.LockRetryIntervalMs : 50) + jitter;
-                    await Task.Delay(delay, ct).ConfigureAwait(false);
+                    _logger.LogWarning("Advisory lock acquisition timed out after {BudgetMs}ms for key {LockKey}", budgetMs, lockKey);
+                    throw new AdvisoryLockTimeoutException(lockKey, 1);
                 }
             }
 
-            if (!allVariantsHit && !acquired)
+            foreach (var (origIdx, res) in groupSampleResults)
             {
-                _logger.LogWarning("Advisory lock acquisition timed out after {BudgetMs}ms for key {LockKey}", budgetMs, lockKey);
-                throw new AdvisoryLockTimeoutException(lockKey, 1);
+                orderedSampleResults[origIdx] = res;
             }
 
-            if (isNewAnchor && resolvedAnchorId != Guid.Empty)
-            {
-                _logger.LogInformation("New anchor created with ID {AnchorId}. Firing post-commit notification.", resolvedAnchorId);
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await _transactionHelper.NotifyAnchorCreatedAsync(resolvedAnchorId, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Failed to send background post-commit notification for AnchorId={AnchorId}", resolvedAnchorId);
-                    }
-                }, CancellationToken.None);
-            }
-
-            lastResolvedAnchorId = resolvedAnchorId;
-            lastIsNewAnchor = isNewAnchor;
+            lastResolvedAnchorId = resolvedAnchorId ?? lastResolvedAnchorId;
             totalProcessedCount += processedCount;
         }
 
-        return new IngestResult(true, lastResolvedAnchorId, totalProcessedCount);
+        return new IngestResult(true, lastResolvedAnchorId, totalProcessedCount, orderedSampleResults);
     }
 
-    /// <summary>
-    /// Processes Case A (all variants hit) within a transaction, claiming ingest events and incrementing occurrence counts.
-    /// </summary>
-    /// <param name="ctx">The ingestion transaction context.</param>
-    /// <param name="anchorId">The resolved incident anchor ID.</param>
-    /// <param name="preparedSamples">The prepared sample list with existing variant IDs.</param>
-    /// <param name="ct">The cancellation token.</param>
-    /// <returns>A tuple containing the anchor ID and total processed count.</returns>
-    private async Task<(Guid AnchorId, int ProcessedCount)> ProcessCaseAAsync(
+    private static void ValidateRequest(IngestBatchRequest? request)
+    {
+        if (request is null)
+        {
+            throw new DomainValidationException("Request body cannot be null.");
+        }
+
+        var errors = new List<string>();
+
+        if (string.IsNullOrWhiteSpace(request.Kind))
+        {
+            errors.Add(ValidationMessages.KindIsRequired);
+        }
+        else if (!AllowedKinds.Contains(request.Kind))
+        {
+            errors.Add(ValidationMessages.InvalidKind);
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Domain))
+        {
+            errors.Add(ValidationMessages.DomainIsRequired);
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Origin))
+        {
+            errors.Add(ValidationMessages.OriginIsRequired);
+        }
+        else if (!AllowedOrigins.Contains(request.Origin))
+        {
+            errors.Add(ValidationMessages.InvalidOrigin);
+        }
+
+        if (request.Samples is null)
+        {
+            errors.Add(ValidationMessages.SamplesCollectionCannotBeNull);
+        }
+        else if (request.Samples.Count == 0)
+        {
+            errors.Add(ValidationMessages.AtLeastOneSampleRequired);
+        }
+        else if (request.Samples.Count > 500)
+        {
+            errors.Add(ValidationMessages.TooManySamples);
+        }
+        else
+        {
+            for (int i = 0; i < request.Samples.Count; i++)
+            {
+                var sample = request.Samples[i];
+                if (sample is null)
+                {
+                    errors.Add($"Sample[{i}] cannot be null.");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(sample.EventId))
+                {
+                    errors.Add($"Sample[{i}]: {ValidationMessages.EventIdIsRequired}");
+                }
+                else if (sample.EventId.Length > InputLimits.MaxEventIdLength)
+                {
+                    errors.Add($"Sample[{i}]: {ValidationMessages.EventIdTooLong}");
+                }
+
+                if (string.IsNullOrWhiteSpace(sample.RawText))
+                {
+                    errors.Add($"Sample[{i}]: {ValidationMessages.RawTextIsRequired}");
+                }
+                else if (sample.RawText.Length > 8192)
+                {
+                    errors.Add($"Sample[{i}]: {ValidationMessages.RawTextLengthExceeded}");
+                }
+
+                if (sample.CollapsedCount < 1)
+                {
+                    errors.Add($"Sample[{i}]: {ValidationMessages.CollapsedCountMustBeAtLeastOne}");
+                }
+            }
+        }
+
+        if (errors.Count == 0 && request.Samples!.Sum(s => (long)s.RawText.Length) > InputLimits.MaxBatchChars)
+        {
+            errors.Add(ValidationMessages.BatchTooLarge);
+        }
+
+        if (errors.Count > 0)
+        {
+            throw new DomainValidationException(errors);
+        }
+    }
+
+    private async Task<(Guid AnchorId, int ProcessedCount, List<(int OriginalIndex, IngestSampleResult Result)> Results)> UpdateExistingIncidentsOnAllVariantsHitAsync(
         IIngestionTransactionContext ctx,
-        Guid anchorId,
-        List<(IngestSample Sample, string ContextFingerprint, string ContextJson, Guid? ExistingVariantId)> preparedSamples,
+        ZeroLockUpdateIngestionParameters parameters,
         CancellationToken ct)
     {
         int processedCount = 0;
-        foreach (var s in preparedSamples)
+        var results = new List<(int, IngestSampleResult)>(parameters.PreparedSamples.Count);
+
+        foreach (var s in parameters.PreparedSamples)
         {
+            var variantId = s.ExistingVariantId!.Value;
             var claimedEventId = await ctx.TryClaimIngestEventAsync(s.Sample.EventId, ct).ConfigureAwait(false);
-            if (claimedEventId == null) continue;
+            if (claimedEventId == null)
+            {
+                results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, parameters.AnchorId, variantId, "duplicate")));
+                continue;
+            }
 
             await ctx.IncrementVariantOccurrenceCountAsync(
-                s.ExistingVariantId!.Value, s.Sample.CollapsedCount, false, ct
+                variantId, s.Sample.CollapsedCount, false, ct
             ).ConfigureAwait(false);
             processedCount++;
+            results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, parameters.AnchorId, variantId, "hit")));
         }
 
-        return (anchorId, processedCount);
+        return (parameters.AnchorId, processedCount, results);
     }
 
-    /// <summary>
-    /// Processes Case B or C (missing anchor or variants) within an advisory locked transaction, creating anchors, variants, or matching via KNN.
-    /// </summary>
-    /// <param name="ctx">The ingestion transaction context.</param>
-    /// <param name="kind">The error kind.</param>
-    /// <param name="domain">The error domain.</param>
-    /// <param name="batchShapeHash">The shape hash.</param>
-    /// <param name="shapeVersion">The shape version.</param>
-    /// <param name="batchShapeTemplate">The normalized shape template text.</param>
-    /// <param name="origin">The source origin.</param>
-    /// <param name="errorEmbedding">The pre-computed error embedding vector, if applicable.</param>
-    /// <param name="preparedSamples">The prepared sample list.</param>
-    /// <param name="missingContextEmbeddings">Dictionary of pre-computed context embeddings for missing variants.</param>
-    /// <param name="ct">The cancellation token.</param>
-    /// <returns>A tuple containing the resolved anchor ID, whether a new anchor was created, and the processed count.</returns>
-    private async Task<(Guid AnchorId, bool IsNewAnchor, int ProcessedCount)> ProcessCaseBCAsync(
+    private async Task<(Guid? AnchorId, bool IsNewAnchor, int ProcessedCount, List<(int OriginalIndex, IngestSampleResult Result)> Results)> RegisterNewVariantsUnderLockAsync(
         IIngestionTransactionContext ctx,
-        string kind,
-        string domain,
-        string batchShapeHash,
-        string shapeVersion,
-        string batchShapeTemplate,
-        string? origin,
-        float[]? errorEmbedding,
-        List<(IngestSample Sample, string ContextFingerprint, string ContextJson, Guid? ExistingVariantId)> preparedSamples,
-        Dictionary<string, float[]> missingContextEmbeddings,
+        LockedIngestionParameters parameters,
         CancellationToken ct)
     {
         Guid innerAnchorId;
         bool newAnchorCreated = false;
+        int processedCount = 0;
+        var results = new List<(int, IngestSampleResult)>(parameters.PreparedSamples.Count);
 
-        // Re-check anchor under lock
-        var currentAnchor = await _incidentReadRepo.GetIncidentByShapeAsync(kind, domain, batchShapeHash, shapeVersion, ct).ConfigureAwait(false);
-        if (currentAnchor == null)
+        // Claim event ids before creating anything, so a batch of replays leaves no empty anchor behind.
+        var claimed = new bool[parameters.PreparedSamples.Count];
+        for (int i = 0; i < claimed.Length; i++)
         {
-            innerAnchorId = Guid.NewGuid();
+            claimed[i] = await ctx.TryClaimIngestEventAsync(parameters.PreparedSamples[i].Sample.EventId, ct).ConfigureAwait(false) != null;
+        }
+
+        if (!parameters.KnownAnchorId.HasValue && !claimed.Contains(true))
+        {
+            var existing = await _incidentReadRepo.GetIncidentByShapeAsync(
+                parameters.Kind, parameters.Domain, parameters.ShapeHash, parameters.ShapeVersion, ct).ConfigureAwait(false);
+
+            foreach (var s in parameters.PreparedSamples)
+            {
+                var variantId = existing is null
+                    ? null
+                    : await ctx.RecheckVariantByFingerprintAsync(existing.Id, s.ContextFingerprint, ct).ConfigureAwait(false);
+                results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, existing?.Id, variantId, "duplicate")));
+            }
+
+            return (existing?.Id, false, 0, results);
+        }
+
+        if (!parameters.KnownAnchorId.HasValue)
+        {
+            var errorEmbedding = parameters.ErrorEmbedding ?? await _embeddingProvider.GenerateEmbeddingAsync(parameters.ShapeTemplate, ct).ConfigureAwait(false);
+
             var newIncident = new ProcessedIncident(
-                Id: innerAnchorId,
-                Kind: kind,
-                Domain: domain,
-                ShapeHash: batchShapeHash,
-                ShapeVersion: shapeVersion,
-                ShapeTemplate: batchShapeTemplate,
-                Origin: origin,
-                ErrorEmbedding: errorEmbedding!,
+                Id: Guid.NewGuid(),
+                Kind: parameters.Kind,
+                Domain: parameters.Domain,
+                ShapeHash: parameters.ShapeHash,
+                ShapeVersion: parameters.ShapeVersion,
+                ShapeTemplate: parameters.ShapeTemplate,
+                Origin: parameters.Origin,
+                ErrorEmbedding: errorEmbedding,
                 EmbeddingModel: _embeddingProvider.ModelName,
                 CreatedAt: DateTimeOffset.UtcNow,
                 UpdatedAt: DateTimeOffset.UtcNow
@@ -345,17 +438,26 @@ public class IngestionService : IIngestionService
             var anchorRes = await ctx.InsertAnchorIfNotExistsAsync(newIncident, ct).ConfigureAwait(false);
             innerAnchorId = anchorRes.Id;
             newAnchorCreated = anchorRes.IsNew;
+            if (newAnchorCreated)
+            {
+                await ctx.NotifyAnchorCreatedAsync(innerAnchorId, ct).ConfigureAwait(false);
+            }
         }
         else
         {
-            innerAnchorId = currentAnchor.Id;
+            innerAnchorId = parameters.KnownAnchorId.Value;
         }
 
-        int processedCount = 0;
-        foreach (var s in preparedSamples)
+        for (int i = 0; i < parameters.PreparedSamples.Count; i++)
         {
-            var claimedEventId = await ctx.TryClaimIngestEventAsync(s.Sample.EventId, ct).ConfigureAwait(false);
-            if (claimedEventId == null) continue;
+            var s = parameters.PreparedSamples[i];
+            if (!claimed[i])
+            {
+                var dupVariantId = s.ExistingVariantId
+                    ?? await ctx.RecheckVariantByFingerprintAsync(innerAnchorId, s.ContextFingerprint, ct).ConfigureAwait(false);
+                results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, innerAnchorId, dupVariantId, "duplicate")));
+                continue;
+            }
 
             var variantId = await ctx.RecheckVariantByFingerprintAsync(innerAnchorId, s.ContextFingerprint, ct).ConfigureAwait(false);
             if (variantId.HasValue)
@@ -363,32 +465,39 @@ public class IngestionService : IIngestionService
                 await ctx.IncrementVariantOccurrenceCountAsync(
                     variantId.Value, s.Sample.CollapsedCount, false, ct
                 ).ConfigureAwait(false);
+                results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, innerAnchorId, variantId.Value, "hit")));
             }
             else
             {
-                var contextEmb = missingContextEmbeddings.TryGetValue(s.ContextFingerprint, out var emb)
+                var contextEmb = parameters.MissingContextEmbeddings.TryGetValue(s.ContextCanonical, out var emb)
                     ? emb
-                    : await _embeddingProvider.GenerateEmbeddingAsync($"{s.Sample.RawText} {s.ContextJson}", ct).ConfigureAwait(false);
+                    : await _embeddingProvider.GenerateEmbeddingAsync(s.ContextCanonical, ct).ConfigureAwait(false);
 
                 var knn = await ctx.FindNearestVariantKnnAsync(innerAnchorId, contextEmb, _embeddingProvider.ModelName, ct).ConfigureAwait(false);
 
-                if (knn != null && knn.Distance < _options.KnnMatchThreshold)
+                if (_options.AutoMergeVariants && knn != null && knn.Distance < _options.KnnMatchThreshold)
                 {
                     await ctx.IncrementVariantOccurrenceCountAsync(
                         knn.VariantId, s.Sample.CollapsedCount, true, ct
                     ).ConfigureAwait(false);
+                    await ctx.InsertVariantFingerprintAsync(
+                        innerAnchorId, s.ContextFingerprint, knn.VariantId, merged: true, distance: knn.Distance, ct
+                    ).ConfigureAwait(false);
+                    results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, innerAnchorId, knn.VariantId, "merged")));
                 }
                 else
                 {
-                    string status = (knn != null && knn.Distance < _options.KnnReviewThreshold) ? "needs_review" : "active";
+                    bool needsReview = knn != null && knn.Distance < _options.KnnReviewThreshold;
+                    string status = needsReview ? "needs_review" : "active";
+                    var newVariantId = Guid.NewGuid();
                     var newVariant = new IncidentVariant(
-                        Id: Guid.NewGuid(),
+                        Id: newVariantId,
                         IncidentId: innerAnchorId,
                         ContextFingerprint: s.ContextFingerprint,
                         ContextEmbedding: contextEmb,
                         EmbeddingModel: _embeddingProvider.ModelName,
-                        ContextJson: s.ContextJson,
-                        ContextSample: s.Sample.RawText,
+                        ContextJson: s.ContextCanonical,
+                        ContextSample: s.ContextCanonical,
                         Status: status,
                         Verified: false,
                         MergedByEmbedding: false,
@@ -399,12 +508,90 @@ public class IngestionService : IIngestionService
                     );
 
                     await ctx.InsertVariantAsync(newVariant, ct).ConfigureAwait(false);
+                    await ctx.InsertVariantFingerprintAsync(
+                        innerAnchorId, s.ContextFingerprint, newVariantId, merged: false, distance: null, ct
+                    ).ConfigureAwait(false);
+                    results.Add((s.OriginalIndex, new IngestSampleResult(s.Sample.EventId, innerAnchorId, newVariantId, needsReview ? "needs_review" : "new")));
                 }
             }
             processedCount++;
         }
 
-        return (innerAnchorId, newAnchorCreated, processedCount);
+        return (innerAnchorId, newAnchorCreated, processedCount, results);
     }
-}
 
+    private async Task<(float[]? ErrorEmbedding, Dictionary<string, float[]> MissingContextEmbeddings)> ResolveMissingEmbeddingsAsync(
+        bool anchorExists,
+        string batchShapeTemplate,
+        List<PreparedSampleItem> preparedSamples,
+        CancellationToken ct)
+    {
+        var textsToEmbed = new List<string>();
+        int? shapeEmbeddingIndex = null;
+
+        if (!anchorExists)
+        {
+            shapeEmbeddingIndex = textsToEmbed.Count;
+            textsToEmbed.Add(batchShapeTemplate);
+        }
+
+        var distinctCanonicals = new List<string>();
+        var seenCanonicals = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in preparedSamples.Where(s => !s.ExistingVariantId.HasValue))
+        {
+            if (seenCanonicals.Add(s.ContextCanonical))
+            {
+                distinctCanonicals.Add(s.ContextCanonical);
+            }
+        }
+
+        textsToEmbed.AddRange(distinctCanonicals);
+
+        float[]? errorEmbedding = null;
+        var missingContextEmbeddings = new Dictionary<string, float[]>(StringComparer.Ordinal);
+
+        if (textsToEmbed.Count > 0)
+        {
+            var batchEmbeddings = (await _embeddingProvider.GenerateBatchEmbeddingsAsync(textsToEmbed, ct).ConfigureAwait(false)).ToArray();
+
+            if (shapeEmbeddingIndex.HasValue)
+            {
+                errorEmbedding = batchEmbeddings[shapeEmbeddingIndex.Value];
+            }
+
+            int embedIdx = shapeEmbeddingIndex.HasValue ? 1 : 0;
+            for (int i = 0; i < distinctCanonicals.Count; i++)
+            {
+                missingContextEmbeddings[distinctCanonicals[i]] = batchEmbeddings[embedIdx + i];
+            }
+        }
+
+        return (errorEmbedding, missingContextEmbeddings);
+    }
+
+    internal sealed record PreparedSampleItem(
+        int OriginalIndex,
+        IngestSample Sample,
+        string ContextFingerprint,
+        string ContextCanonical,
+        Guid? ExistingVariantId
+    );
+
+    internal sealed record ZeroLockUpdateIngestionParameters(
+        Guid AnchorId,
+        IReadOnlyList<PreparedSampleItem> PreparedSamples
+    );
+
+    internal sealed record LockedIngestionParameters(
+        Guid? KnownAnchorId,
+        string Kind,
+        string Domain,
+        string ShapeHash,
+        string ShapeVersion,
+        string ShapeTemplate,
+        string Origin,
+        float[]? ErrorEmbedding,
+        IReadOnlyList<PreparedSampleItem> PreparedSamples,
+        IReadOnlyDictionary<string, float[]> MissingContextEmbeddings
+    );
+}

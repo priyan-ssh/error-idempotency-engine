@@ -19,6 +19,13 @@ public class IngestionOptions
     [Range(0, 500)]
     public int LockRetryJitterMs { get; set; } = 25;
 
+    /// <summary>
+    /// When true, a context closer than KnnMatchThreshold is merged into the existing variant.
+    /// Off by default: a one-word difference such as a version number can fall under the threshold,
+    /// so such contexts get their own variant marked needs_review.
+    /// </summary>
+    public bool AutoMergeVariants { get; set; }
+
     [Range(0.001, 1.0)]
     public float KnnMatchThreshold { get; set; } = 0.10f;
 

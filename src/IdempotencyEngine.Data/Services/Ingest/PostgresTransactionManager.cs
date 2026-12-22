@@ -1,6 +1,6 @@
 using System.Data;
-using IdempotencyEngine.Domain.Interfaces;
 using Dapper;
+using IdempotencyEngine.Domain.Interfaces;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -9,59 +9,70 @@ namespace IdempotencyEngine.Data.Services.Ingest;
 
 /// <summary>
 /// Implements database transaction management and post-commit notifications for ingestion.
+/// Retries transient serialization (40001) and deadlock (40P01) failures up to 3 times.
 /// </summary>
 public class PostgresTransactionManager : ITransactionHelper
 {
-    private readonly string _connectionString;
+    private const int MaxTransientRetries = 3;
+    private readonly NpgsqlDataSource _dataSource;
     private readonly ILogger<PostgresTransactionManager> _logger;
 
-    public PostgresTransactionManager(string connectionString, ILogger<PostgresTransactionManager>? logger = null)
+    public PostgresTransactionManager(NpgsqlDataSource dataSource, ILogger<PostgresTransactionManager>? logger = null)
     {
-        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        _dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
         _logger = logger ?? NullLogger<PostgresTransactionManager>.Instance;
     }
 
-    /// <summary>
-    /// Executes an action within a database transaction.
-    /// </summary>
-    /// <typeparam name="T"></typeparam>
-    /// <param name="action"></param>
-    /// <param name="ct"></param>
-    /// <returns>Result of the action</returns>
     public async Task<T> ExecuteInTransactionAsync<T>(
         Func<IIngestionTransactionContext, Task<T>> action,
         CancellationToken ct)
     {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct).ConfigureAwait(false);
+        for (int attempt = 0; ; attempt++)
+        {
+            await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct).ConfigureAwait(false);
 
-        try
-        {
-            var ctx = new PostgresIngestionContext(conn, tx);
-            var result = await action(ctx).ConfigureAwait(false);
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-            return result;
-        }
-        catch
-        {
-            await tx.RollbackAsync(ct).ConfigureAwait(false);
-            throw;
+            try
+            {
+                var ctx = new PostgresIngestionContext(conn, tx);
+                var result = await action(ctx).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return result;
+            }
+            catch (PostgresException pgEx) when (
+                attempt < MaxTransientRetries &&
+                (pgEx.SqlState == PostgresErrorCodes.DeadlockDetected ||
+                 pgEx.SqlState == PostgresErrorCodes.SerializationFailure))
+            {
+                await SafeRollbackAsync(tx).ConfigureAwait(false);
+                var delayMs = (10 * (attempt + 1)) + Random.Shared.Next(0, 15);
+                _logger.LogWarning(
+                    pgEx,
+                    "Transient PostgreSQL error {SqlState} on transaction attempt {Attempt}/{MaxRetries}. Retrying in {DelayMs}ms.",
+                    pgEx.SqlState,
+                    attempt + 1,
+                    MaxTransientRetries,
+                    delayMs);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                await SafeRollbackAsync(tx).ConfigureAwait(false);
+                _logger.LogError(ex, "Database transaction failed and was rolled back.");
+                throw;
+            }
         }
     }
 
-    /// <summary>
-    /// Sends a PostgreSQL NOTIFY event to inform listeners that a new incident anchor has been created.
-    /// </summary>
-    /// <param name="anchorId"></param>
-    /// <param name="ct"></param>
-    /// <returns></returns>
-    public async Task NotifyAnchorCreatedAsync(Guid anchorId, CancellationToken ct)
+    private async Task SafeRollbackAsync(NpgsqlTransaction tx)
     {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-        const string sql = "SELECT pg_notify('anchor_created', @AnchorId);";
-        var cmd = new CommandDefinition(sql, new { AnchorId = anchorId.ToString() }, commandTimeout: 5, cancellationToken: ct);
-        await conn.ExecuteAsync(cmd).ConfigureAwait(false);
+        try
+        {
+            await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception rollbackEx)
+        {
+            _logger.LogWarning(rollbackEx, "Transaction rollback failed; connection disposal will clean up.");
+        }
     }
 }

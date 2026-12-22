@@ -3,9 +3,13 @@ namespace IdempotencyEngine.Domain.Interfaces;
 public interface IFingerprintGenerator
 {
     /// <summary>
-    /// Computes a deterministic fingerprint for the given context represented as a dictionary of key-value pairs.
+    /// Computes the canonical sorted JSON string (with scalars normalized to invariant strings)
+    /// and its lowercase hexadecimal SHA256 fingerprint hash.
     /// </summary>
-    /// <param name="context">The context dictionary containing key-value pairs to fingerprint.</param>
-    /// <returns>A lowercase hexadecimal SHA256 fingerprint hash of the context dictionary.</returns>
+    (string Canonical, string Fingerprint) ComputeCanonicalAndFingerprint(IDictionary<string, object>? context);
+
+    /// <summary>
+    /// Computes a deterministic SHA256 fingerprint for the given context dictionary.
+    /// </summary>
     string ComputeContextFingerprint(IDictionary<string, object>? context);
 }

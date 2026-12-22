@@ -131,4 +131,30 @@ public class FingerprintGeneratorTests
 
         hashFromJsonElement.Should().Be(hashFromDict);
     }
+
+    [Fact]
+    public void ComputeCanonicalAndFingerprint_ScalarIntVsStringAndKeyOrder_ProduceSameCanonicalAndHash()
+    {
+        var generator = new FingerprintGenerator();
+
+        var ctx1 = new Dictionary<string, object>
+        {
+            { "pid", 1 },
+            { "host", "db-01" },
+            { "ssl", true }
+        };
+        var ctx2 = new Dictionary<string, object>
+        {
+            { "ssl", "true" },
+            { "host", "db-01" },
+            { "pid", "1" }
+        };
+
+        var r1 = generator.ComputeCanonicalAndFingerprint(ctx1);
+        var r2 = generator.ComputeCanonicalAndFingerprint(ctx2);
+
+        r1.Canonical.Should().Be("{\"host\":\"db-01\",\"pid\":\"1\",\"ssl\":\"true\"}");
+        r1.Canonical.Should().Be(r2.Canonical);
+        r1.Fingerprint.Should().Be(r2.Fingerprint);
+    }
 }

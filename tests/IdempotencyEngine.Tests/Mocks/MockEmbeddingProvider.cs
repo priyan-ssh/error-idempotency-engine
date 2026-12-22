@@ -1,14 +1,12 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Security.Cryptography;
+using System.Text;
 using IdempotencyEngine.Domain.Interfaces;
 
 namespace IdempotencyEngine.Tests.Mocks;
 
 /// <summary>
-/// Fast, deterministic mock embedding provider for unit testing without ONNX model binaries.
+/// Fast, cross-process deterministic mock embedding provider for tests without ONNX binaries.
+/// Distinct inputs produce near-orthogonal unit vectors (cosine distance ~ 1.0).
 /// </summary>
 public class MockEmbeddingProvider : IEmbeddingProvider
 {
@@ -36,24 +34,22 @@ public class MockEmbeddingProvider : IEmbeddingProvider
     {
         var vector = new float[Dimensions];
         if (string.IsNullOrWhiteSpace(text))
-            return vector;
-
-        var hash = (uint)text.GetHashCode();
-        float sum = 0f;
-
-        for (int i = 0; i < Dimensions; i++)
         {
-            vector[i] = (float)Math.Sin(hash + i * 31);
-            sum += vector[i] * vector[i];
+            return vector;
         }
 
-        float norm = (float)Math.Sqrt(sum);
-        if (norm > 0.00001f)
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+        uint state = BitConverter.ToUInt32(digest, 0) ^ BitConverter.ToUInt32(digest, 4);
+        if (state == 0) state = 0x9E3779B9u;
+
+        float normInv = 1.0f / MathF.Sqrt(Dimensions);
+        for (int i = 0; i < Dimensions; i++)
         {
-            for (int i = 0; i < Dimensions; i++)
-            {
-                vector[i] /= norm;
-            }
+            // Xorshift32
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            vector[i] = ((state & 1u) == 0u ? 1.0f : -1.0f) * normInv;
         }
 
         return vector;

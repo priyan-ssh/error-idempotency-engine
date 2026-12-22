@@ -6,26 +6,25 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
+using Microsoft.ML.Tokenizers;
 
 namespace IdempotencyEngine.Data.Services.Onnx;
 
 /// <summary>
-/// Production embedding provider that generates 384-dimensional vector embeddings using an ONNX Runtime model.
-/// SessionOptions are supplied via an IOnnxSessionOptionsFactory for flexible hardware execution provider selection (CPU, GPU, NPU).
+/// Embedding provider using real BERT WordPiece tokenization, fixed 128-token padding,
+/// mask-weighted mean pooling over last_hidden_state, and L2 normalization.
+/// Fails fast on missing model/vocab, empty text, or inference errors.
 /// </summary>
 public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
 {
+    private const int ClsTokenId = 101;
+    private const int SepTokenId = 102;
+
     private readonly EmbeddingOptions _options;
-    private readonly InferenceSession? _session;
+    private readonly InferenceSession _session;
+    private readonly BertTokenizer _tokenizer;
     private readonly ILogger<OnnxEmbeddingProvider> _logger;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="OnnxEmbeddingProvider"/> class with the specified embedding options, ONNX session options factory, and logger.
-    /// </summary>
-    /// <param name="options"></param>
-    /// <param name="sessionOptionsFactory"></param>
-    /// <param name="logger"></param>
-    /// <exception cref="ArgumentNullException"></exception>
     public OnnxEmbeddingProvider(
         IOptions<EmbeddingOptions> options,
         IOnnxSessionOptionsFactory sessionOptionsFactory,
@@ -35,206 +34,205 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
         var factory = sessionOptionsFactory ?? throw new ArgumentNullException(nameof(sessionOptionsFactory));
         _logger = logger ?? NullLogger<OnnxEmbeddingProvider>.Instance;
 
-        var resolvedModelPath = ResolveModelPath(_options.ModelPath);
+        if (_options.MaxTokens < 3)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxTokens must be at least 3.");
+        }
 
-        if (File.Exists(resolvedModelPath))
+        var resolvedModelPath = ResolveAssetPath(_options.ModelPath, "Models");
+        if (!File.Exists(resolvedModelPath))
         {
-            _logger.LogInformation("Loading ONNX model from path: {ModelPath} (ModelId: {ModelId})", resolvedModelPath, _options.ModelId);
-            var sessionOptions = factory.CreateOptions();
-            _session = new InferenceSession(resolvedModelPath, sessionOptions);
-            _logger.LogInformation("ONNX inference session successfully initialized.");
+            throw new FileNotFoundException($"ONNX model file not found at '{resolvedModelPath}'.", resolvedModelPath);
         }
-        else
+
+        var resolvedVocabPath = ResolveAssetPath(_options.VocabPath, "Models");
+        if (!File.Exists(resolvedVocabPath))
         {
-            _logger.LogWarning("ONNX model file not found at path: {ModelPath}. Falling back to deterministic hash-based embedding generation.", _options.ModelPath);
+            throw new FileNotFoundException($"WordPiece vocab file not found at '{resolvedVocabPath}'.", resolvedVocabPath);
         }
+
+        _logger.LogInformation(
+            "Loading ONNX model '{ModelPath}' and vocab '{VocabPath}' (ModelId={ModelId}, MaxTokens={MaxTokens}).",
+            resolvedModelPath,
+            resolvedVocabPath,
+            _options.ModelId,
+            _options.MaxTokens);
+
+        _tokenizer = BertTokenizer.Create(resolvedVocabPath, new BertOptions
+        {
+            LowerCaseBeforeTokenization = true,
+            ApplyBasicTokenization = true,
+            SplitOnSpecialTokens = true
+        });
+
+        var sessionOptions = factory.CreateOptions();
+        _session = new InferenceSession(resolvedModelPath, sessionOptions);
+        _logger.LogInformation("ONNX inference session successfully initialized.");
     }
 
-    /// <summary>
-    /// Resolves the model path by checking if the file exists in the provided path or in common subdirectories. If the file is not found, returns the original path.
-    /// </summary>
-    /// <param name="modelPath"></param>
-    /// <returns>Path to the model file.</returns>
-    private static string ResolveModelPath(string modelPath)
+    private static string ResolveAssetPath(string assetPath, string defaultSubdir)
     {
-        if (File.Exists(modelPath))
-            return modelPath;
+        if (File.Exists(assetPath) || Path.IsPathRooted(assetPath))
+        {
+            return assetPath;
+        }
 
         var baseDir = AppContext.BaseDirectory;
+        var fileName = Path.GetFileName(assetPath);
         var candidates = new[]
         {
-            Path.Combine(baseDir, modelPath),
-            Path.Combine(baseDir, "Models", Path.GetFileName(modelPath)),
-            Path.Combine(baseDir, "models", Path.GetFileName(modelPath))
+            Path.Combine(baseDir, assetPath),
+            Path.Combine(baseDir, defaultSubdir, fileName),
+            Path.Combine(baseDir, defaultSubdir.ToLowerInvariant(), fileName)
         };
 
-        return candidates.FirstOrDefault(File.Exists) ?? modelPath;
+        return candidates.FirstOrDefault(File.Exists) ?? Path.Combine(baseDir, assetPath);
     }
 
     public string ModelName => _options.ModelId;
-
     public int Dimensions => _options.Dimensions;
 
-    /// <summary>
-    /// Generates a vector embedding for the given text using the ONNX model. If the model is not available or an error occurs during inference, a deterministic hash-based fallback embedding is generated instead. The embedding is normalized to unit length (L2 normalization).
-    /// </summary>
-    /// <param name="text"></param>
-    /// <param name="cancellationToken"></param>
-    /// <returns>Embedding vector.</returns>
     public Task<float[]> GenerateEmbeddingAsync(string text, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
-            _logger.LogDebug("GenerateEmbeddingAsync received empty text. Returning zero vector.");
-            return Task.FromResult(new float[_options.Dimensions]);
+            throw new ArgumentException("Input text for embedding cannot be null or whitespace.", nameof(text));
         }
 
-        if (_session == null)
-        {
-            _logger.LogTrace("Generating fallback embedding for text (session is null).");
-            return Task.FromResult(GenerateFallbackEmbedding(text));
-        }
-
-        try
-        {
-            var embedding = RunInference(text);
-            return Task.FromResult(embedding);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error during ONNX inference execution. Falling back to deterministic embedding.");
-            return Task.FromResult(GenerateFallbackEmbedding(text));
-        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var embedding = RunInference(text);
+        return Task.FromResult(embedding);
     }
 
-    /// <summary>
-    /// Generates vector embeddings for a batch of texts using the ONNX model. If the model is not available or an error occurs during inference, a deterministic hash-based fallback embedding is generated instead. The embeddings are normalized to unit length (L2 normalization).
-    /// </summary>
-    /// <param name="texts"></param>
-    /// <param name="cancellationToken"></param>
-    /// <returns>Array of embedding vectors.</returns>
     public Task<float[][]> GenerateBatchEmbeddingsAsync(IEnumerable<string> texts, CancellationToken cancellationToken = default)
     {
+        if (texts is null)
+        {
+            throw new ArgumentNullException(nameof(texts));
+        }
+
         var list = texts.ToList();
-        _logger.LogDebug("Generating batch embeddings for {Count} texts.", list.Count);
         var results = new float[list.Count][];
 
         for (int i = 0; i < list.Count; i++)
         {
-            results[i] = string.IsNullOrWhiteSpace(list[i]) 
-                ? new float[_options.Dimensions] 
-                : (_session == null ? GenerateFallbackEmbedding(list[i]) : RunInference(list[i]));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(list[i]))
+            {
+                throw new ArgumentException($"Batch input at index {i} cannot be null or whitespace.", nameof(texts));
+            }
+            results[i] = RunInference(list[i]);
         }
 
         return Task.FromResult(results);
     }
 
-    /// <summary>
-    /// Runs inference on the ONNX model for the given text, generating a vector embedding. The text is tokenized, and the resulting tokens are fed into the model. The output embedding is normalized to unit length (L2 normalization). If the model is not available or an error occurs during inference, a deterministic hash-based fallback embedding is generated instead.
-    /// </summary>
-    /// <param name="text"></param>
-    /// <returns>Embedding vector.</returns>
     private float[] RunInference(string text)
     {
-        var tokens = SimpleTokenize(text, maxSeqLength: 128);
-        var inputIdsTensor = new DenseTensor<long>(tokens.InputIds, new[] { 1, tokens.InputIds.Length });
-        var attentionMaskTensor = new DenseTensor<long>(tokens.AttentionMask, new[] { 1, tokens.AttentionMask.Length });
-        var tokenTypeIdsTensor = new DenseTensor<long>(new long[tokens.InputIds.Length], new[] { 1, tokens.InputIds.Length });
+        int maxContentTokens = _options.MaxTokens - 2;
+        var rawIds = _tokenizer.EncodeToIds(text, addSpecialTokens: false);
 
-        var inputs = new List<NamedOnnxValue>
+        // Long input is split into consecutive windows so every token contributes;
+        // truncating would give texts that differ only near the end identical vectors.
+        var pooled = new float[_options.Dimensions];
+        float maskSum = 0f;
+        int offset = 0;
+        int windows = 0;
+
+        do
         {
-            NamedOnnxValue.CreateFromTensor("input_ids", inputIdsTensor),
-            NamedOnnxValue.CreateFromTensor("attention_mask", attentionMaskTensor),
-            NamedOnnxValue.CreateFromTensor("token_type_ids", tokenTypeIdsTensor)
-        };
+            int contentLen = Math.Min(rawIds.Count - offset, maxContentTokens);
+            maskSum += AccumulateWindow(rawIds, offset, contentLen, pooled);
+            offset += contentLen;
+            windows++;
+        }
+        while (offset < rawIds.Count && windows < _options.MaxWindows);
 
-        using var results = _session!.Run(inputs);
-        var outputTensor = results.First().AsTensor<float>();
+        if (offset < rawIds.Count)
+        {
+            _logger.LogWarning(
+                "Input tokenized to {TokenCount} WordPiece tokens; only the first {Windows} windows ({Used} tokens) were embedded (MaxWindows).",
+                rawIds.Count,
+                windows,
+                offset);
+        }
 
-        var embedding = new float[_options.Dimensions];
-        var tensorArray = outputTensor.ToArray();
+        for (int d = 0; d < pooled.Length; d++)
+        {
+            pooled[d] /= maskSum;
+        }
 
-        int copyLength = Math.Min(_options.Dimensions, tensorArray.Length);
-        Array.Copy(tensorArray, embedding, copyLength);
-
-        NormalizeL2(embedding);
-        return embedding;
+        NormalizeL2(pooled);
+        return pooled;
     }
 
     /// <summary>
-    /// Tokenizes the input text into a sequence of token IDs and attention masks for ONNX model inference. The text is lowercased, split into words, and each word is hashed to generate a pseudo-token ID. The resulting token IDs and attention masks are returned as arrays. Special tokens [CLS] (101) and [SEP] (102) are added at the beginning and end of the sequence, respectively. If the text exceeds the maximum sequence length, it is truncated.
+    /// Runs one fixed-length window, adds its token vectors to <paramref name="sum"/>,
+    /// and returns the number of tokens added.
     /// </summary>
-    /// <param name="text"></param>
-    /// <param name="maxSeqLength"></param>
-    /// <returns>Tuple of input IDs and attention masks.</returns>
-    private (long[] InputIds, long[] AttentionMask) SimpleTokenize(string text, int maxSeqLength)
+    private int AccumulateWindow(IReadOnlyList<int> rawIds, int offset, int contentLen, float[] sum)
     {
-        var words = text.ToLowerInvariant().Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        var inputIds = new long[maxSeqLength];
-        var attentionMask = new long[maxSeqLength];
+        int seqLen = _options.MaxTokens;
+        var inputIds = new long[seqLen];
+        var attentionMask = new long[seqLen];
+        var tokenTypeIds = new long[seqLen];
 
-        inputIds[0] = 101;
+        inputIds[0] = ClsTokenId;
         attentionMask[0] = 1;
 
-        int len = Math.Min(words.Length, maxSeqLength - 2);
-        for (int i = 0; i < len; i++)
+        for (int i = 0; i < contentLen; i++)
         {
-            inputIds[i + 1] = (Math.Abs(words[i].GetHashCode()) % 30000) + 1000;
+            inputIds[i + 1] = rawIds[offset + i];
             attentionMask[i + 1] = 1;
         }
 
-        inputIds[len + 1] = 102;
-        attentionMask[len + 1] = 1;
+        inputIds[contentLen + 1] = SepTokenId;
+        attentionMask[contentLen + 1] = 1;
 
-        return (inputIds, attentionMask);
-    }
-
-    /// <summary>
-    /// Generates a deterministic fallback embedding for the given text by computing a hash of the text and using it to create a pseudo-random vector. The resulting vector is normalized to unit length (L2 normalization). This method is used when the ONNX model is not available or an error occurs during inference.
-    /// </summary>
-    /// <param name="text"></param>
-    /// <returns>Fallback embedding vector.</returns>
-    private float[] GenerateFallbackEmbedding(string text)
-    {
-        var result = new float[_options.Dimensions];
-        var hash = (uint)text.GetHashCode();
-
-        for (int i = 0; i < _options.Dimensions; i++)
+        var inputs = new List<NamedOnnxValue>
         {
-            result[i] = (float)Math.Sin(hash + i);
-        }
+            NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(inputIds, new[] { 1, seqLen })),
+            NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(attentionMask, new[] { 1, seqLen })),
+            NamedOnnxValue.CreateFromTensor("token_type_ids", new DenseTensor<long>(tokenTypeIds, new[] { 1, seqLen }))
+        };
 
-        NormalizeL2(result);
-        return result;
-    }
+        using var results = _session.Run(inputs);
+        var outputTensor = results.First(r => r.Name == "last_hidden_state").AsTensor<float>();
 
-    /// <summary>
-    /// Normalizes the input vector to unit length (L2 normalization). If the vector has a norm of zero, it remains unchanged. This method is used to ensure that the generated embeddings have consistent magnitude, which is important for similarity calculations.
-    /// </summary>
-    /// <param name="vector"></param>
-    private static void NormalizeL2(float[] vector)
-    {
-        float sum = 0f;
-        for (int i = 0; i < vector.Length; i++)
+        int tokens = contentLen + 2;
+        for (int t = 0; t < tokens; t++)
         {
-            sum += vector[i] * vector[i];
-        }
-
-        float norm = (float)Math.Sqrt(sum);
-        if (norm > 0.00001f)
-        {
-            for (int i = 0; i < vector.Length; i++)
+            for (int d = 0; d < sum.Length; d++)
             {
-                vector[i] /= norm;
+                sum[d] += outputTensor[0, t, d];
             }
         }
+
+        return tokens;
     }
 
-    /// <summary>
-    /// Disposes the ONNX inference session and releases any unmanaged resources. This method should be called when the <see cref="OnnxEmbeddingProvider"/> is no longer needed to free up memory and other resources used by the ONNX runtime.
-    /// </summary>
+    private static void NormalizeL2(float[] vector)
+    {
+        double sum = 0d;
+        for (int i = 0; i < vector.Length; i++)
+        {
+            sum += (double)vector[i] * vector[i];
+        }
+
+        double norm = Math.Sqrt(sum);
+        if (norm <= 1e-12)
+        {
+            throw new InvalidOperationException("Computed embedding has near-zero norm.");
+        }
+
+        for (int i = 0; i < vector.Length; i++)
+        {
+            vector[i] = (float)(vector[i] / norm);
+        }
+    }
+
     public void Dispose()
     {
-        _session?.Dispose();
+        _session.Dispose();
     }
 }

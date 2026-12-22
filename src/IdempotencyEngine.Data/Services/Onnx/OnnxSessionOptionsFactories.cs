@@ -8,19 +8,13 @@ using Microsoft.ML.OnnxRuntime;
 
 namespace IdempotencyEngine.Data.Services.Onnx;
 
-/// <summary>
-/// Factory for creating ONNX SessionOptions based on the configured hardware execution provider (CPU, DirectML, OpenVINO).
-/// </summary>
 internal static class OnnxNativeResolver
 {
     private static int _initialized;
 
-    /// <summary>
-    /// Ensures that the native ONNX Runtime libraries are loaded and the appropriate execution provider is initialized based on the current platform and configuration. This method is idempotent and can be called multiple times without adverse effects. It handles loading of native libraries for Linux platforms, including OpenVINO and Intel NPU Compiler libraries, and sets up a custom DllImport resolver for the ONNX Runtime library.
-    /// </summary>
     public static void EnsureInitialized()
     {
-        if (System.Threading.Interlocked.Exchange(ref _initialized, 1) != 0)
+        if (Interlocked.Exchange(ref _initialized, 1) != 0)
             return;
 
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
@@ -34,7 +28,6 @@ internal static class OnnxNativeResolver
 
             var nativeDir = nativeCandidates.FirstOrDefault(Directory.Exists) ?? nativeCandidates[0];
 
-            // Pre-load OpenVINO and Intel NPU Compiler libraries into process space
             if (Directory.Exists(nativeDir))
             {
                 var preloadLibs = new[]
@@ -55,7 +48,7 @@ internal static class OnnxNativeResolver
                 }
             }
 
-            NativeLibrary.SetDllImportResolver(typeof(SessionOptions).Assembly, (libraryName, assembly, searchPath) =>
+            NativeLibrary.SetDllImportResolver(typeof(SessionOptions).Assembly, (libraryName, _, _) =>
             {
                 if (libraryName == "onnxruntime" || libraryName == "onnxruntime.dll")
                 {
@@ -84,47 +77,39 @@ internal static class OnnxNativeResolver
 /// </summary>
 public class CpuSessionOptionsFactory : IOnnxSessionOptionsFactory
 {
+    private readonly int _intraOpThreads;
+
+    public CpuSessionOptionsFactory(int intraOpThreads) => _intraOpThreads = intraOpThreads;
+
     public SessionOptions CreateOptions()
     {
         OnnxNativeResolver.EnsureInitialized();
         var options = new SessionOptions();
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+        options.IntraOpNumThreads = _intraOpThreads;
         return options;
     }
 }
 
 /// <summary>
-/// Execution provider factory targeting DirectML hardware acceleration (Intel Arc GPU / DirectX 12).
-/// </summary>
-public class DirectMlSessionOptionsFactory : IOnnxSessionOptionsFactory
-{
-    private readonly int _deviceId;
-
-    public DirectMlSessionOptionsFactory(int deviceId = 0)
-    {
-        _deviceId = deviceId;
-    }
-
-    public SessionOptions CreateOptions()
-    {
-        var options = new SessionOptions();
-        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-        options.AppendExecutionProvider_DML(_deviceId);
-        return options;
-    }
-}
-
-/// <summary>
-/// Execution provider factory targeting OpenVINO acceleration (Intel NPU / Core Ultra processors).
+/// Execution provider factory targeting OpenVINO acceleration (Intel NPU / CPU / GPU).
 /// </summary>
 public class OpenVinoSessionOptionsFactory : IOnnxSessionOptionsFactory
 {
     private readonly string _deviceType;
     private readonly ILogger<OpenVinoSessionOptionsFactory> _logger;
 
-    public OpenVinoSessionOptionsFactory(string deviceType = "NPU", ILogger<OpenVinoSessionOptionsFactory>? logger = null)
+    public string DeviceType => _deviceType;
+
+    private readonly int _intraOpThreads;
+
+    public OpenVinoSessionOptionsFactory(
+        string deviceType = "CPU",
+        ILogger<OpenVinoSessionOptionsFactory>? logger = null,
+        int intraOpThreads = 1)
     {
-        _deviceType = deviceType;
+        _intraOpThreads = intraOpThreads;
+        _deviceType = string.IsNullOrWhiteSpace(deviceType) ? "CPU" : deviceType.Trim().ToUpperInvariant();
         _logger = logger ?? NullLogger<OpenVinoSessionOptionsFactory>.Instance;
     }
 
@@ -133,17 +118,21 @@ public class OpenVinoSessionOptionsFactory : IOnnxSessionOptionsFactory
         OnnxNativeResolver.EnsureInitialized();
         var options = new SessionOptions();
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+        options.IntraOpNumThreads = _intraOpThreads;
 
-        _logger.LogInformation("Initializing strict OpenVINO Execution Provider for device: {DeviceType}", _deviceType);
+        if (string.Equals(_deviceType, "NPU", StringComparison.OrdinalIgnoreCase))
+        {
+            options.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1");
+        }
+
+        _logger.LogInformation("Initializing OpenVINO Execution Provider for device: {DeviceType}", _deviceType);
         options.AppendExecutionProvider_OpenVINO(_deviceType);
-        _logger.LogInformation("Successfully initialized OpenVINO Execution Provider for device: {DeviceType}", _deviceType);
-
         return options;
     }
 }
 
 /// <summary>
-/// Composite selector factory that dynamically instantiates and delegates to the appropriate hardware SessionOptions factory based on OnnxHardwareOptions configuration.
+/// Composite selector factory that instantiates the configured SessionOptions factory based on OnnxHardwareOptions.
 /// </summary>
 public class ConfigurableOnnxSessionOptionsFactory : IOnnxSessionOptionsFactory
 {
@@ -155,30 +144,33 @@ public class ConfigurableOnnxSessionOptionsFactory : IOnnxSessionOptionsFactory
         ILogger<ConfigurableOnnxSessionOptionsFactory>? logger = null)
     {
         _logger = logger ?? NullLogger<ConfigurableOnnxSessionOptionsFactory>.Instance;
+        _hardwareOptions = hardwareOptions?.Value ?? new OnnxHardwareOptions();
+    }
 
-        if (hardwareOptions?.Value == null)
+    public IOnnxSessionOptionsFactory CreateSelectedFactory()
+    {
+        var provider = _hardwareOptions.ExecutionProvider?.Trim().ToUpperInvariant() ?? "CPU";
+
+        return provider switch
         {
-            _logger.LogWarning("OnnxHardwareOptions configuration missing or null. Silently falling back to default CPU execution provider.");
-            _hardwareOptions = new OnnxHardwareOptions();
-        }
-        else
-        {
-            _hardwareOptions = hardwareOptions.Value;
-        }
+            "CPU" => new CpuSessionOptionsFactory(_hardwareOptions.ResolveIntraOpThreads()),
+            "NPU" => new OpenVinoSessionOptionsFactory("NPU", intraOpThreads: _hardwareOptions.ResolveIntraOpThreads()),
+            "OPENVINO" => new OpenVinoSessionOptionsFactory(
+                _hardwareOptions.DeviceType, intraOpThreads: _hardwareOptions.ResolveIntraOpThreads()),
+            _ => throw new InvalidOperationException(
+                $"Unknown OnnxHardwareOptions:ExecutionProvider '{_hardwareOptions.ExecutionProvider}'. Use CPU, NPU, or OpenVINO.")
+        };
     }
 
     public SessionOptions CreateOptions()
     {
-        var provider = _hardwareOptions.ExecutionProvider?.ToUpperInvariant();
-        _logger.LogInformation("Configuring ONNX execution provider: {Provider} (DeviceId: {DeviceId})", provider ?? "CPU", _hardwareOptions.DeviceId);
+        var selected = CreateSelectedFactory();
+        _logger.LogInformation(
+            "Configuring ONNX execution provider: {Provider} (DeviceType: {DeviceType}, DeviceId: {DeviceId})",
+            _hardwareOptions.ExecutionProvider,
+            _hardwareOptions.DeviceType,
+            _hardwareOptions.DeviceId);
 
-        IOnnxSessionOptionsFactory selectedFactory = provider switch
-        {
-            "DIRECTML" or "GPU" => new DirectMlSessionOptionsFactory(_hardwareOptions.DeviceId),
-            "OPENVINO" or "NPU" => new OpenVinoSessionOptionsFactory("NPU"),
-            _ => new CpuSessionOptionsFactory()
-        };
-
-        return selectedFactory.CreateOptions();
+        return selected.CreateOptions();
     }
 }
