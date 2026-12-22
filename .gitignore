@@ -17,7 +17,18 @@ project.lock.json
 project.fragment.lock.json
 artifacts/
 
-# Publish output
+# Runtime binaries, native libraries & models
+src/IdempotencyEngine.Data/runtimes/
+src/IdempotencyEngine.Data/Runtimes/
+src/IdempotencyEngine.Data/models/
+src/IdempotencyEngine.Data/Models/
+
+# Personal Q&A / Dev logs
+docs/PersonalQaLog.html
+
+# Personal documentation (private repo)
+/personal/
+
 publish/
 **/publish/
 
@@ -140,6 +151,8 @@ Desktop.ini
 # -----------------------------------------------------------------------------
 # Scratch & Temporary
 # -----------------------------------------------------------------------------
+logs/
+*.log
 scratch/
 tmp/
 temp/
