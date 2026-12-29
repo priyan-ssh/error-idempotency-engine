@@ -392,4 +392,36 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
         Func<Task> unknownKind = () => repository.FindNearestAnchorAsync("bogus", Basis(0), SearchModel, 0.20f);
         await unknownKind.Should().ThrowAsync<ArgumentOutOfRangeException>();
     }
+
+    // ---------- L1: variants created before migration 004 get their fingerprint row ----------
+
+    [IntegrationFact]
+    public async Task Migration008_BackfillsMissingFingerprintRows_SoOldVariantsAreFoundAgain()
+    {
+        var ingest = CreateIngestion();
+        var context = new Dictionary<string, object> { ["host"] = "db-1" };
+        var seeded = await ingest.IngestBatchAsync(Batch(new IngestSample("evt-old-1", "pre-004 variant", context)));
+        var variantId = seeded.Samples![0].VariantId!.Value;
+
+        await using var conn = await _dataSource!.OpenConnectionAsync();
+        // Simulate a variant written before migration 004: no mapping row.
+        await conn.ExecuteAsync("DELETE FROM VariantFingerprints WHERE variant_id = @Id", new { Id = variantId });
+
+        var before = await ingest.IngestBatchAsync(Batch(new IngestSample("evt-old-2", "pre-004 variant", context)));
+        before.Samples![0].Outcome.Should().Be("failed", "without the mapping row the insert path hits the unique constraint");
+
+        for (int run = 0; run < 2; run++)
+        {
+            // Make DbUp apply 008 again, to prove it backfills and is safe to repeat.
+            await conn.ExecuteAsync("DELETE FROM schemaversions WHERE scriptname LIKE '%008_backfill_variant_fingerprints.sql'");
+            new IdempotencyEngine.Data.Services.Migrations.MigrationRunner().RunMigrations(_connectionString).Should().BeTrue();
+        }
+
+        var mapped = await conn.QuerySingleAsync<(Guid VariantId, bool Merged)>(
+            "SELECT variant_id AS VariantId, merged AS Merged FROM VariantFingerprints WHERE variant_id = @Id", new { Id = variantId });
+        mapped.Should().Be((variantId, false));
+
+        var after = await ingest.IngestBatchAsync(Batch(new IngestSample("evt-old-3", "pre-004 variant", context)));
+        after.Samples![0].Should().Match<IngestSampleResult>(s => s.Outcome == "hit" && s.VariantId == variantId);
+    }
 }
