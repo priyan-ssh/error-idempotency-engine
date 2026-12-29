@@ -157,4 +157,110 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
             "SELECT count(*) FROM ProcessedIngests WHERE event_id IN ('evt-good','evt-nul-val','evt-nul-key')");
         stored.Should().Be(0);
     }
+
+    // ---------- M2b: a failing group is reported per sample; the other groups are stored ----------
+
+    private static string LockKeyFor(string rawText) =>
+        IdempotencyEngine.Domain.Models.AdvisoryLockKey.Format(
+            "error", "default", new Sha256Hasher().ComputeSha256(new TextNormalizer().Normalize(rawText)), "v1");
+
+    private async Task<(NpgsqlConnection Conn, NpgsqlTransaction Tx)> HoldLockAsync(string rawText)
+    {
+        var conn = await _dataSource!.OpenConnectionAsync();
+        var tx = await conn.BeginTransactionAsync();
+        var held = await conn.QuerySingleAsync<bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(@Key, 0));", new { Key = LockKeyFor(rawText) }, tx);
+        held.Should().BeTrue();
+        return (conn, tx);
+    }
+
+    private static readonly IngestSample[] ThreeGroupSamples =
+    {
+        new("evt-g-a", "volume ran out of space", null, 2),
+        new("evt-g-b", "upstream refused the connection", null, 3),
+        new("evt-g-c", "certificate has expired", null, 5),
+    };
+
+    [IntegrationFact]
+    public async Task Http_OneGroupLockHeld_Returns207_ThenResendStoresTheRest_WithExactCounts()
+    {
+        await using var factory = CreateFactory();
+        var client = factory.CreateClient();
+        var body = new
+        {
+            kind = "error", domain = "default", origin = "watcher",
+            samples = ThreeGroupSamples.Select(s => new { event_id = s.EventId, raw_text = s.RawText, collapsed_count = s.CollapsedCount }).ToArray()
+        };
+
+        var (lockConn, lockTx) = await HoldLockAsync("upstream refused the connection");
+        HttpResponseMessage partial;
+        try
+        {
+            partial = await client.PostAsJsonAsync("/ingest", body);
+        }
+        finally
+        {
+            await lockTx.RollbackAsync();
+            await lockConn.DisposeAsync();
+        }
+
+        partial.StatusCode.Should().Be(HttpStatusCode.MultiStatus);
+        var first = (await partial.Content.ReadFromJsonAsync<IngestResult>(SnakeCase))!;
+        first.StoredCount.Should().Be(2);
+        first.FailedCount.Should().Be(1);
+        first.Samples!.Select(s => s.Outcome).Should().Equal("new", "failed", "new");
+        first.Samples![1].Retryable.Should().BeTrue();
+        first.Samples[1].Reason.Should().Be("lock_timeout");
+
+        var resend = await client.PostAsJsonAsync("/ingest", body);
+
+        resend.StatusCode.Should().Be(HttpStatusCode.OK);
+        var second = (await resend.Content.ReadFromJsonAsync<IngestResult>(SnakeCase))!;
+        second.Samples!.Select(s => s.Outcome).Should().Equal("duplicate", "new", "duplicate");
+        second.FailedCount.Should().Be(0);
+
+        await using var conn = await _dataSource!.OpenConnectionAsync();
+        var counts = (await conn.QueryAsync<long>(
+            """
+            SELECT v.occurrence_count FROM IncidentVariants v
+            JOIN ProcessedIncidents a ON a.id = v.incident_id
+            WHERE a.shape_template IN ('volume ran out of space', 'upstream refused the connection', 'certificate has expired')
+            ORDER BY v.occurrence_count
+            """)).ToList();
+        counts.Should().Equal(2, 3, 5);
+    }
+
+    [IntegrationFact]
+    public async Task Http_SingleSampleWithLockHeld_Returns503_WithRetryAfterAndPerSampleBody()
+    {
+        await using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var (lockConn, lockTx) = await HoldLockAsync("lonely contended error");
+        HttpResponseMessage response;
+        try
+        {
+            response = await client.PostAsJsonAsync("/ingest", new
+            {
+                kind = "error", domain = "default", origin = "agent",
+                samples = new[] { new { event_id = "evt-503", raw_text = "lonely contended error" } }
+            });
+        }
+        finally
+        {
+            await lockTx.RollbackAsync();
+            await lockConn.DisposeAsync();
+        }
+
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        response.Headers.RetryAfter?.Delta.Should().Be(TimeSpan.FromSeconds(1));
+        var result = (await response.Content.ReadFromJsonAsync<IngestResult>(SnakeCase))!;
+        result.Samples!.Should().ContainSingle().Which.Should().Be(
+            new IngestSampleResult("evt-503", null, null, "failed", true, "lock_timeout"));
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions SnakeCase = new()
+    {
+        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower
+    };
 }

@@ -233,11 +233,11 @@ public sealed class Phase1PostgresIntegrationTests : IAsyncLifetime
         held.Should().BeTrue();
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        Func<Task> act = () => ingest.IngestBatchAsync(new IngestBatchRequest(
+        var result = await ingest.IngestBatchAsync(new IngestBatchRequest(
             "b-contend", "error", "default", "agent", null, "v1",
             new[] { new IngestSample("evt-contend-1", rawText) }));
 
-        await act.Should().ThrowAsync<AdvisoryLockTimeoutException>();
+        result.Samples![0].Should().Be(new IngestSampleResult("evt-contend-1", null, null, "failed", true, "lock_timeout"));
         sw.Stop();
         sw.ElapsedMilliseconds.Should().BeGreaterThanOrEqualTo(500);
 

@@ -68,6 +68,8 @@ public class IngestionServiceTests
         public bool LockAcquired { get; set; } = true;
         public bool ThrowLockTimeout { get; set; }
         public Exception? ExceptionToThrow { get; set; }
+        public HashSet<string> BusyLockKeys { get; } = new(StringComparer.Ordinal);
+        public Dictionary<int, Exception> ThrowOnCall { get; } = new();
         public int LockAttempts { get; private set; }
         public int TransactionCalls { get; private set; }
         public HashSet<string> ClaimedEvents { get; } = new(StringComparer.Ordinal);
@@ -81,10 +83,15 @@ public class IngestionServiceTests
 
         public async Task<T> ExecuteInTransactionAsync<T>(Func<IIngestionTransactionContext, Task<T>> action, CancellationToken ct = default)
         {
+            ct.ThrowIfCancellationRequested();
             TransactionCalls++;
             if (ExceptionToThrow is not null)
             {
                 throw ExceptionToThrow;
+            }
+            if (ThrowOnCall.TryGetValue(TransactionCalls, out var onCall))
+            {
+                throw onCall;
             }
             return await action(this);
         }
@@ -92,6 +99,10 @@ public class IngestionServiceTests
         public Task<bool> TryAcquireAdvisoryXactLockAsync(string lockKey, CancellationToken ct = default)
         {
             LockAttempts++;
+            if (BusyLockKeys.Contains(lockKey))
+            {
+                return Task.FromResult(false);
+            }
             if (ThrowLockTimeout)
             {
                 return Task.FromResult(false);
@@ -309,52 +320,113 @@ public class IngestionServiceTests
     }
 
     [Fact]
-    public async Task IngestBatchAsync_LockTimeout_SleepsBetweenRetriesAndDoesNotSpin()
+    public async Task IngestBatchAsync_LockTimeout_SleepsBetweenRetries_ThenReportsRetryableFailure()
     {
         var txHelper = new FakeTransactionHelper { ThrowLockTimeout = true, LockAcquired = false };
         var service = CreateService(
             txHelper: txHelper,
             options: new IngestionOptions { LockBudgetMs = 2000, LockRetryIntervalMs = 50, LockRetryJitterMs = 25 });
 
-        var request = new IngestBatchRequest(
-            BatchId: "batch-4",
-            Kind: "error",
-            Domain: "default",
-            Origin: "agent",
-            RulesHash: null,
-            ShapeVersion: "v1",
-            Samples: new List<IngestSample> { new("evt-lock", "timeout test") });
+        var result = await service.IngestBatchAsync(SingleSample(new IngestSample("evt-lock", "timeout test")));
 
-        Func<Task> act = async () => await service.IngestBatchAsync(request);
-
-        await act.Should().ThrowAsync<AdvisoryLockTimeoutException>();
+        result.Success.Should().BeFalse();
+        result.FailedCount.Should().Be(1);
+        result.StoredCount.Should().Be(0);
+        result.Samples![0].Should().Be(new IngestSampleResult("evt-lock", null, null, "failed", true, "lock_timeout"));
         txHelper.LockAttempts.Should().BeInRange(20, 45);
     }
 
     [Fact]
-    public async Task IngestBatchAsync_NonLockDatabaseException_SurfacesImmediatelyWithoutRetry()
+    public async Task IngestBatchAsync_NonTransientException_ReportsNonRetryableFailureWithoutRetry()
     {
         var txHelper = new FakeTransactionHelper
         {
             ExceptionToThrow = new InvalidOperationException("FK constraint failed")
         };
-        var service = CreateService(
-            txHelper: txHelper,
-            options: new IngestionOptions { LockBudgetMs = 2000, LockRetryIntervalMs = 50, LockRetryJitterMs = 25 });
+        var service = CreateService(txHelper: txHelper);
 
-        var request = new IngestBatchRequest(
-            BatchId: "batch-err",
-            Kind: "error",
-            Domain: "default",
-            Origin: "agent",
-            RulesHash: null,
-            ShapeVersion: "v1",
-            Samples: new List<IngestSample> { new("evt-err", "fk failure test") });
+        var result = await service.IngestBatchAsync(SingleSample(new IngestSample("evt-err", "fk failure test")));
 
-        Func<Task> act = async () => await service.IngestBatchAsync(request);
-
-        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("FK constraint failed");
+        result.Samples![0].Outcome.Should().Be("failed");
+        result.Samples[0].Retryable.Should().BeFalse();
+        result.Samples[0].Reason.Should().Be("internal_error");
         txHelper.TransactionCalls.Should().Be(1);
+    }
+
+    private static string LockKeyFor(string rawText) =>
+        IdempotencyEngine.Domain.Models.AdvisoryLockKey.Format(
+            "error", "default", new Sha256Hasher().ComputeSha256(new TextNormalizer().Normalize(rawText)), "v1");
+
+    private static IngestBatchRequest ThreeGroups() =>
+        new("b-three", "error", "default", "agent", null, "v1", new[]
+        {
+            new IngestSample("evt-a", "disk full on volume"),
+            new IngestSample("evt-b", "connection refused by upstream"),
+            new IngestSample("evt-c", "certificate expired for host"),
+        });
+
+    [Fact]
+    public async Task IngestBatchAsync_OneGroupLockBusy_StoresOtherGroups_AndMarksOnlyThatGroupRetryable()
+    {
+        var tx = new FakeTransactionHelper();
+        tx.BusyLockKeys.Add(LockKeyFor("connection refused by upstream"));
+        var service = CreateService(txHelper: tx, options: new IngestionOptions { LockBudgetMs = 200, LockRetryIntervalMs = 20, LockRetryJitterMs = 0 });
+
+        var result = await service.IngestBatchAsync(ThreeGroups());
+
+        result.StoredCount.Should().Be(2);
+        result.FailedCount.Should().Be(1);
+        result.Success.Should().BeFalse();
+        result.Samples!.Select(s => (s.EventId, s.Outcome)).Should().Equal(("evt-a", "new"), ("evt-b", "failed"), ("evt-c", "new"));
+        result.Samples![1].Retryable.Should().BeTrue();
+        result.Samples[1].Reason.Should().Be("lock_timeout");
+        tx.ClaimedEvents.Should().BeEquivalentTo(new[] { "evt-a", "evt-c" });
+    }
+
+    [Fact]
+    public async Task IngestBatchAsync_GroupFailsWithTransientDbError_IsRetryable_OtherGroupsStillRun()
+    {
+        var tx = new FakeTransactionHelper();
+        tx.ThrowOnCall[2] = new FakeTransientDbException();
+        var service = CreateService(txHelper: tx);
+
+        var result = await service.IngestBatchAsync(ThreeGroups());
+
+        result.StoredCount.Should().Be(2);
+        result.Samples!.Should().ContainSingle(s => s.Outcome == "failed")
+            .Which.Should().Match<IngestSampleResult>(s => s.Retryable == true && s.Reason == "database_unavailable");
+    }
+
+    [Fact]
+    public async Task IngestBatchAsync_GroupFailsWithBug_IsNotRetryable_OtherGroupsStillRun()
+    {
+        var tx = new FakeTransactionHelper();
+        tx.ThrowOnCall[1] = new NullReferenceException("bug");
+        var service = CreateService(txHelper: tx);
+
+        var result = await service.IngestBatchAsync(ThreeGroups());
+
+        result.StoredCount.Should().Be(2);
+        result.Samples!.Should().ContainSingle(s => s.Outcome == "failed")
+            .Which.Should().Match<IngestSampleResult>(s => s.Retryable == false && s.Reason == "internal_error");
+    }
+
+    [Fact]
+    public async Task IngestBatchAsync_RequestCancelled_PropagatesInsteadOfReportingFailure()
+    {
+        var service = CreateService();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Func<Task> act = () => service.IngestBatchAsync(ThreeGroups(), cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    private sealed class FakeTransientDbException : System.Data.Common.DbException
+    {
+        public FakeTransientDbException() : base("connection reset") { }
+        public override bool IsTransient => true;
     }
 
     [Fact]
