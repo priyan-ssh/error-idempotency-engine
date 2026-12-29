@@ -70,6 +70,31 @@ public class IncidentReadRepository : IIncidentReadRepository
         return row?.ToEntity();
     }
 
+    // One statement per kind with the kind as a literal, so the planner can use that kind's partial HNSW
+    // index (migration 007) and nothing is filtered away after the index scan. Kinds come from a fixed set.
+    private static readonly IReadOnlyDictionary<string, string> NearestAnchorSqlByKind =
+        new[] { "error", "problem", "decision" }.ToDictionary(
+            k => k,
+            k => $"""
+                SELECT id AS Id,
+                       kind AS Kind,
+                       domain AS Domain,
+                       shape_hash AS ShapeHash,
+                       shape_version AS ShapeVersion,
+                       shape_template AS ShapeTemplate,
+                       origin AS Origin,
+                       embedding_model AS EmbeddingModel,
+                       created_at AS CreatedAt,
+                       updated_at AS UpdatedAt,
+                       (error_embedding <=> @Vector::vector) AS Distance
+                FROM ProcessedIncidents
+                WHERE kind = '{k}'
+                  AND embedding_model = @ActiveModel
+                ORDER BY error_embedding <=> @Vector::vector ASC
+                LIMIT 1;
+                """,
+            StringComparer.Ordinal);
+
     public async Task<AnchorAnnResult?> FindNearestAnchorAsync(
         string kind,
         float[] errorVector,
@@ -77,34 +102,22 @@ public class IncidentReadRepository : IIncidentReadRepository
         float threshold,
         CancellationToken ct = default)
     {
-        const string sql = """
-            SELECT id AS Id,
-                   kind AS Kind,
-                   domain AS Domain,
-                   shape_hash AS ShapeHash,
-                   shape_version AS ShapeVersion,
-                   shape_template AS ShapeTemplate,
-                   origin AS Origin,
-                   embedding_model AS EmbeddingModel,
-                   created_at AS CreatedAt,
-                   updated_at AS UpdatedAt,
-                   (error_embedding <=> @Vector::vector) AS Distance
-            FROM ProcessedIncidents
-            WHERE kind = @Kind
-              AND embedding_model = @ActiveModel
-              AND (error_embedding <=> @Vector::vector) <= @Threshold
-            ORDER BY error_embedding <=> @Vector::vector ASC
-            LIMIT 1;
-            """;
+        if (!NearestAnchorSqlByKind.TryGetValue(kind, out var sql))
+        {
+            throw new ArgumentOutOfRangeException(nameof(kind), kind, "Kind must be one of: error, problem, decision.");
+        }
 
         await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         var cmd = new CommandDefinition(
             sql,
-            new { Kind = kind, Vector = errorVector, ActiveModel = activeModel, Threshold = (double)threshold },
+            new { Vector = errorVector, ActiveModel = activeModel },
             commandTimeout: 5,
             cancellationToken: ct);
         var row = await conn.QuerySingleOrDefaultAsync<IncidentAnnRow>(cmd).ConfigureAwait(false);
-        return row is null ? null : new AnchorAnnResult(row.ToEntity(), row.Distance);
+
+        // The threshold is checked on the nearest row rather than in WHERE: as a filter it would be applied after
+        // the index scan, and an empty result would make the scan run on to its limit.
+        return row is null || row.Distance > threshold ? null : new AnchorAnnResult(row.ToEntity(), row.Distance);
     }
 
     public async Task<IReadOnlyList<string>> GetValidDomainsAsync(CancellationToken cancellationToken = default)

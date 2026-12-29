@@ -263,4 +263,133 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
     {
         PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower
     };
+
+    // ---------- Nearest-neighbour searches must not lose rows to the HNSW candidate limit ----------
+    // pgvector applies WHERE filters after the HNSW index scan. Its iterative scan keeps going past ef_search, but
+    // only up to hnsw.max_scan_tuples or its memory budget; with enough closer rows that fail the filter (variants of
+    // other anchors, anchors of another kind) it silently returns nothing. The planner may choose that plan on its own;
+    // these tests force it and cap the scan, so they fail on any query that relies on a post-index filter.
+
+    private const string SearchModel = "search-test-model";
+
+    private static string VectorLiteral(int hotDim, double hot, double noise, int seed)
+    {
+        var rng = new Random(seed);
+        var values = new double[384];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = noise * rng.NextDouble();
+        }
+        values[hotDim] = hot;
+        return "[" + string.Join(",", values.Select(v => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture))) + "]";
+    }
+
+    private static float[] Basis(int dim)
+    {
+        var v = new float[384];
+        v[dim] = 1f;
+        return v;
+    }
+
+    private NpgsqlDataSource CreateIndexPreferringDataSource()
+    {
+        var builder = new NpgsqlConnectionStringBuilder(_connectionString)
+        {
+            // Prefer index order, and cap the iterative scan as a large table would: 2,000 closer decoys > 500.
+            Options = "-c enable_sort=off -c enable_seqscan=off -c hnsw.max_scan_tuples=500"
+        };
+        return NpgsqlDataSource.Create(builder.ConnectionString);
+    }
+
+    private async Task<Guid> InsertAnchorAsync(NpgsqlConnection conn, string kind, string shape, string vector)
+    {
+        return await conn.QuerySingleAsync<Guid>(
+            """
+            INSERT INTO ProcessedIncidents (kind, domain, shape_hash, shape_version, shape_template, origin, error_embedding, embedding_model)
+            VALUES (@Kind, 'default', @Shape, 'v1', @Shape, 'agent', @Vector::vector, @Model)
+            RETURNING id
+            """,
+            new { Kind = kind, Shape = shape, Vector = vector, Model = SearchModel });
+    }
+
+    private static async Task<Guid> InsertVariantAsync(NpgsqlConnection conn, Guid anchorId, string fingerprint, string vector)
+    {
+        return await conn.QuerySingleAsync<Guid>(
+            """
+            INSERT INTO IncidentVariants (incident_id, context_fingerprint, context_embedding, embedding_model, context_json, context_sample)
+            VALUES (@AnchorId, @Fp, @Vector::vector, @Model, '{}'::jsonb, '{}')
+            RETURNING id
+            """,
+            new { AnchorId = anchorId, Fp = fingerprint, Vector = vector, Model = SearchModel });
+    }
+
+    [IntegrationFact]
+    public async Task VariantKnn_FindsTheAnchorsOwnVariant_PastTwoThousandCloserDecoys()
+    {
+        Guid target;
+        Guid targetVariant;
+        await using (var conn = await _dataSource!.OpenConnectionAsync())
+        {
+            target = await InsertAnchorAsync(conn, "error", "knn-target", VectorLiteral(3, 1, 0, 1));
+            targetVariant = await InsertVariantAsync(conn, target, "fp-target", VectorLiteral(1, 1, 0, 2));
+            var decoyAnchor = await InsertAnchorAsync(conn, "error", "knn-decoys", VectorLiteral(4, 1, 0, 3));
+            await conn.ExecuteAsync(
+                """
+                INSERT INTO IncidentVariants (incident_id, context_fingerprint, context_embedding, embedding_model, context_json, context_sample)
+                SELECT @AnchorId, 'fp-decoy-' || g,
+                       ('[' || array_to_string(ARRAY(SELECT CASE WHEN i = 1 THEN 1.0 ELSE random() * 0.0001 + g * 0 END FROM generate_series(1, 384) i), ',') || ']')::vector,
+                       @Model, '{}'::jsonb, '{}'
+                FROM generate_series(1, 2000) g
+                """,
+                new { AnchorId = decoyAnchor, Model = SearchModel });
+            await conn.ExecuteAsync("ANALYZE IncidentVariants");
+        }
+
+        await using var forced = CreateIndexPreferringDataSource();
+        var query = Basis(0);
+
+        var viaRepository = await new VariantReadRepository(forced).FindNearestVariantAsync(target, query, SearchModel);
+
+        await using var conn2 = await forced.OpenConnectionAsync();
+        await using var tx = await conn2.BeginTransactionAsync();
+        var viaIngest = await new PostgresIngestionContext(conn2, tx).FindNearestVariantKnnAsync(target, query, SearchModel, CancellationToken.None);
+
+        viaRepository.Should().NotBeNull("the anchor has a variant, so the search must return it");
+        viaRepository!.VariantId.Should().Be(targetVariant);
+        viaIngest.Should().NotBeNull();
+        viaIngest!.VariantId.Should().Be(targetVariant);
+    }
+
+    [IntegrationFact]
+    public async Task AnchorAnn_FindsRareKindWithinThreshold_PastTwoThousandCloserAnchorsOfAnotherKind()
+    {
+        Guid decision;
+        await using (var conn = await _dataSource!.OpenConnectionAsync())
+        {
+            // cosine distance to the query (axis 0) is about 0.005: well within the 0.20 threshold
+            decision = await InsertAnchorAsync(conn, "decision", "ann-decision", VectorLiteral(0, 1, 0.01, 7));
+            await conn.ExecuteAsync(
+                """
+                INSERT INTO ProcessedIncidents (kind, domain, shape_hash, shape_version, shape_template, origin, error_embedding, embedding_model)
+                SELECT 'error', 'default', 'ann-decoy-' || g, 'v1', 'ann-decoy-' || g, 'agent',
+                       ('[' || array_to_string(ARRAY(SELECT CASE WHEN i = 1 THEN 1.0 ELSE random() * 0.0001 + g * 0 END FROM generate_series(1, 384) i), ',') || ']')::vector,
+                       @Model
+                FROM generate_series(1, 2000) g
+                """,
+                new { Model = SearchModel });
+            await conn.ExecuteAsync("ANALYZE ProcessedIncidents");
+        }
+
+        await using var forced = CreateIndexPreferringDataSource();
+
+        var found = await new IncidentReadRepository(forced).FindNearestAnchorAsync("decision", Basis(0), SearchModel, 0.20f);
+        found.Should().NotBeNull("a decision anchor lies within the threshold");
+        found!.Incident.Id.Should().Be(decision);
+
+        var repository = new IncidentReadRepository(forced);
+        (await repository.FindNearestAnchorAsync("decision", Basis(5), SearchModel, 0.20f))
+            .Should().BeNull("the only decision anchor is about 1.0 away, beyond the threshold");
+        Func<Task> unknownKind = () => repository.FindNearestAnchorAsync("bogus", Basis(0), SearchModel, 0.20f);
+        await unknownKind.Should().ThrowAsync<ArgumentOutOfRangeException>();
+    }
 }

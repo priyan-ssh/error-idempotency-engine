@@ -111,14 +111,18 @@ public class VariantReadRepository : IVariantReadRepository
 
     public async Task<VariantKNNResult?> FindNearestVariantAsync(Guid incidentId, float[] contextVector, string activeModel, CancellationToken ct = default)
     {
+        // Exact search over this anchor's variants (few rows, found through idx_variants_incident). Ordering by the
+        // global HNSW index instead would apply the anchor filter after the scan and could miss them all.
         const string sql = """
-            SELECT id AS VariantId,
-                   incident_id AS IncidentId,
-                   (context_embedding <=> @Vector::vector) AS Distance
-            FROM IncidentVariants
-            WHERE incident_id = @IncidentId
-              AND embedding_model = @ActiveModel
-            ORDER BY context_embedding <=> @Vector::vector ASC
+            WITH candidates AS MATERIALIZED (
+                SELECT id, incident_id, (context_embedding <=> @Vector::vector) AS distance
+                FROM IncidentVariants
+                WHERE incident_id = @IncidentId
+                  AND embedding_model = @ActiveModel
+            )
+            SELECT id AS VariantId, incident_id AS IncidentId, distance AS Distance
+            FROM candidates
+            ORDER BY distance ASC
             LIMIT 1;
             """;
 

@@ -111,11 +111,16 @@ public class PostgresIngestionContext : IIngestionTransactionContext
 
     public async Task<VariantKNNResult?> FindNearestVariantKnnAsync(Guid incidentId, float[] contextEmbedding, string embeddingModel, CancellationToken ct)
     {
+        // Exact search over this anchor's variants; see VariantReadRepository.FindNearestVariantAsync.
         const string sql = @"
-            SELECT id AS VariantId, incident_id AS IncidentId, (context_embedding <=> @Vector::vector) AS Distance
-            FROM IncidentVariants
-            WHERE incident_id = @IncidentId AND embedding_model = @EmbeddingModel
-            ORDER BY context_embedding <=> @Vector::vector ASC
+            WITH candidates AS MATERIALIZED (
+                SELECT id, incident_id, (context_embedding <=> @Vector::vector) AS distance
+                FROM IncidentVariants
+                WHERE incident_id = @IncidentId AND embedding_model = @EmbeddingModel
+            )
+            SELECT id AS VariantId, incident_id AS IncidentId, distance AS Distance
+            FROM candidates
+            ORDER BY distance ASC
             LIMIT 1;";
 
         var cmd = new CommandDefinition(
