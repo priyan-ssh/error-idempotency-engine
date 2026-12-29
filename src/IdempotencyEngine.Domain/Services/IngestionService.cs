@@ -338,9 +338,9 @@ public class IngestionService : IIngestionService
                     errors.Add($"Sample[{i}]: {ValidationMessages.RawTextLengthExceeded}");
                 }
 
-                if (sample.CollapsedCount < 1)
+                if (sample.CollapsedCount < 1 || sample.CollapsedCount > InputLimits.MaxCollapsedCount)
                 {
-                    errors.Add($"Sample[{i}]: {ValidationMessages.CollapsedCountMustBeAtLeastOne}");
+                    errors.Add($"Sample[{i}]: {ValidationMessages.CollapsedCountOutOfRange}");
                 }
             }
         }

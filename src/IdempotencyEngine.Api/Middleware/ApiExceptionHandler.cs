@@ -126,6 +126,7 @@ public sealed class ApiExceptionHandler : IExceptionHandler
                 pgEx.SqlState == PostgresErrorCodes.ForeignKeyViolation ||
                 pgEx.SqlState == PostgresErrorCodes.CheckViolation ||
                 pgEx.SqlState == PostgresErrorCodes.NotNullViolation ||
+                pgEx.SqlState == PostgresErrorCodes.NumericValueOutOfRange ||
                 // NUL bytes: Postgres rejects them in text (22021) and jsonb (22P05).
                 pgEx.SqlState == PostgresErrorCodes.CharacterNotInRepertoire ||
                 pgEx.SqlState == PostgresErrorCodes.UntranslatableCharacter):

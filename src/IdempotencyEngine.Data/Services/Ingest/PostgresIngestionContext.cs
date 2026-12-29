@@ -42,7 +42,7 @@ public class PostgresIngestionContext : IIngestionTransactionContext
     {
         const string sql = @"
             UPDATE IncidentVariants
-            SET occurrence_count = occurrence_count + @Count,
+            SET occurrence_count = LEAST(occurrence_count::numeric + @Count, 9223372036854775807)::bigint,
                 merged_by_embedding = merged_by_embedding OR @MergedByEmbedding,
                 last_seen_at = NOW()
             WHERE id = @VariantId;";

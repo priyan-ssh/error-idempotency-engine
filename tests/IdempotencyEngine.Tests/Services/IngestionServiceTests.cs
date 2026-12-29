@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using FluentAssertions;
+using IdempotencyEngine.Domain.Constants;
 using IdempotencyEngine.Domain.Dtos;
 using IdempotencyEngine.Domain.Entities;
 using IdempotencyEngine.Domain.Exceptions;
@@ -440,5 +441,30 @@ public class IngestionServiceTests
 
         var badCount = new IngestBatchRequest("b3", "error", "default", "agent", null, "v1", new[] { new IngestSample("e1", "text", null, 0) });
         await FluentActions.Awaiting(() => service.IngestBatchAsync(badCount)).Should().ThrowAsync<DomainValidationException>();
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(InputLimits.MaxCollapsedCount + 1)]
+    [InlineData(long.MaxValue)]
+    public async Task IngestBatchAsync_CollapsedCountOutOfRange_IsRejectedBeforeAnyTransaction(long count)
+    {
+        var tx = new FakeTransactionHelper();
+        var service = CreateService(txHelper: tx);
+
+        Func<Task> act = () => service.IngestBatchAsync(SingleSample(new IngestSample("evt-count", "text", null, count)));
+
+        await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*CollapsedCount*");
+        tx.TransactionCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task IngestBatchAsync_CollapsedCountAtCap_IsAccepted()
+    {
+        var service = CreateService();
+
+        var result = await service.IngestBatchAsync(SingleSample(new IngestSample("evt-cap", "text", null, InputLimits.MaxCollapsedCount)));
+
+        result.Samples![0].Outcome.Should().Be("new");
     }
 }

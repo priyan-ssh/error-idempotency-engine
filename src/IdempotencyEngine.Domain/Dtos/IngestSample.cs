@@ -14,6 +14,6 @@ public record IngestSample(
 
     IReadOnlyDictionary<string, object>? Context = null,
 
-    [Range(1, long.MaxValue, ErrorMessage = ValidationMessages.CollapsedCountMustBeAtLeastOne)]
+    [Range(1L, InputLimits.MaxCollapsedCount, ErrorMessage = ValidationMessages.CollapsedCountOutOfRange)]
     long CollapsedCount = 1
 );
