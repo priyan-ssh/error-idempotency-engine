@@ -170,3 +170,12 @@ TEST_REPORT.md
 IMPLEMENTATION_NOTES.md
 future_extensions.md
 .agents/
+.claude/
+tools/explainer-video/out/
+
+# Agent-harness configuration: kept locally, not published
+.opencode/
+core/
+opencode.json
+GEMINI.md
+scripts/sync-harnesses.py
