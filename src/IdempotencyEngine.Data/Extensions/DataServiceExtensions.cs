@@ -24,7 +24,7 @@ public static class DataServiceExtensions
             if (string.IsNullOrWhiteSpace(connectionString))
             {
                 throw new InvalidOperationException(
-                    "ConnectionStrings:DefaultConnection is not configured. Set ConnectionStrings__DefaultConnection or use dotnet user-secrets.");
+                    "ConnectionStrings:DefaultConnection is not configured. Set the ConnectionStrings__DefaultConnection environment variable (scripts/run-api.sh sets a local default).");
             }
             return NpgsqlDataSource.Create(connectionString);
         });
