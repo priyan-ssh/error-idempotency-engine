@@ -1,0 +1,17 @@
+.git
+.agents
+.claude
+personal
+tools
+**/bin
+**/obj
+**/node_modules
+**/dist
+**/TestResults
+src/IdempotencyEngine.Data/Models
+src/IdempotencyEngine.Data/Runtimes
+.opencode
+core
+opencode.json
+GEMINI.md
+docs/changes-explainer.html
