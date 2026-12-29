@@ -34,6 +34,7 @@ public class DomainsController : ControllerBase
     /// Creates a new domain (POST /domains).
     /// </summary>
     [HttpPost]
+    [RequestSizeLimit(64 * 1024)] // name, description (1,024 characters) and shape version
     [ProducesResponseType(typeof(DomainItem), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]

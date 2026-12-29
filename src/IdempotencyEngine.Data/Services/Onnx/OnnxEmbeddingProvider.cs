@@ -24,6 +24,12 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     private readonly InferenceSession _session;
     private readonly BertTokenizer _tokenizer;
     private readonly ILogger<OnnxEmbeddingProvider> _logger;
+    private readonly SemaphoreSlim _inferenceGate;
+    private int _activeInferences;
+    private int _peakConcurrentInferences;
+
+    /// <summary>Highest number of model passes seen running at once; for tests.</summary>
+    internal int PeakConcurrentInferences => Volatile.Read(ref _peakConcurrentInferences);
 
     public OnnxEmbeddingProvider(
         IOptions<EmbeddingOptions> options,
@@ -38,6 +44,13 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(options), "MaxTokens must be at least 3.");
         }
+
+        if (_options.MaxConcurrentInferences < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxConcurrentInferences must be at least 1.");
+        }
+
+        _inferenceGate = new SemaphoreSlim(_options.MaxConcurrentInferences, _options.MaxConcurrentInferences);
 
         var resolvedModelPath = ResolveAssetPath(_options.ModelPath, "Models");
         if (!File.Exists(resolvedModelPath))
@@ -92,19 +105,17 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     public string ModelName => _options.ModelId;
     public int Dimensions => _options.Dimensions;
 
-    public Task<float[]> GenerateEmbeddingAsync(string text, CancellationToken cancellationToken = default)
+    public async Task<float[]> GenerateEmbeddingAsync(string text, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
             throw new ArgumentException("Input text for embedding cannot be null or whitespace.", nameof(text));
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        var embedding = RunInference(text);
-        return Task.FromResult(embedding);
+        return await RunGatedInferenceAsync(text, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<float[][]> GenerateBatchEmbeddingsAsync(IEnumerable<string> texts, CancellationToken cancellationToken = default)
+    public async Task<float[][]> GenerateBatchEmbeddingsAsync(IEnumerable<string> texts, CancellationToken cancellationToken = default)
     {
         if (texts is null)
         {
@@ -121,10 +132,32 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
             {
                 throw new ArgumentException($"Batch input at index {i} cannot be null or whitespace.", nameof(texts));
             }
-            results[i] = RunInference(list[i]);
+            results[i] = await RunGatedInferenceAsync(list[i], cancellationToken).ConfigureAwait(false);
         }
 
-        return Task.FromResult(results);
+        return results;
+    }
+
+    // The gate is taken per text, not per batch, so one large batch cannot hold every slot while other requests wait.
+    private async Task<float[]> RunGatedInferenceAsync(string text, CancellationToken cancellationToken)
+    {
+        await _inferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var active = Interlocked.Increment(ref _activeInferences);
+            int peak;
+            while (active > (peak = Volatile.Read(ref _peakConcurrentInferences)) &&
+                   Interlocked.CompareExchange(ref _peakConcurrentInferences, active, peak) != peak)
+            {
+            }
+
+            return RunInference(text);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeInferences);
+            _inferenceGate.Release();
+        }
     }
 
     private float[] RunInference(string text)
@@ -234,5 +267,6 @@ public class OnnxEmbeddingProvider : IEmbeddingProvider, IDisposable
     public void Dispose()
     {
         _session.Dispose();
+        _inferenceGate.Dispose();
     }
 }

@@ -50,6 +50,22 @@ public sealed class ApiExceptionHandler : IExceptionHandler
                 };
                 break;
 
+            // Raised by Kestrel, for example 413 when a body exceeds [RequestSizeLimit]; keep its status code.
+            case BadHttpRequestException badRequest:
+                statusCode = badRequest.StatusCode;
+                _logger.LogWarning("Request rejected with {StatusCode} on {Path} (TraceId={TraceId})", statusCode, httpContext.Request.Path, traceId);
+                problem = new ProblemDetails
+                {
+                    Type = "https://tools.ietf.org/html/rfc7807#section-3.1",
+                    Title = statusCode == StatusCodes.Status413PayloadTooLarge ? "Payload Too Large" : "Bad Request",
+                    Status = statusCode,
+                    Detail = statusCode == StatusCodes.Status413PayloadTooLarge
+                        ? "The request body is larger than this endpoint accepts."
+                        : "The request could not be read.",
+                    Instance = httpContext.Request.Path
+                };
+                break;
+
             case UnknownDomainException domainEx:
                 statusCode = StatusCodes.Status422UnprocessableEntity;
                 _logger.LogWarning("Unknown domain '{Domain}' on {Path} (TraceId={TraceId})", domainEx.Domain, httpContext.Request.Path, traceId);

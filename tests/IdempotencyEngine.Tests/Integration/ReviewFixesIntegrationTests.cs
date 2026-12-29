@@ -454,4 +454,36 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
         await using var conn = await _dataSource!.OpenConnectionAsync();
         (await conn.ExecuteScalarAsync<long>("SELECT count(*) FROM Domains WHERE name LIKE 'abc%' OR name = 'goodname'")).Should().Be(0);
     }
+
+    // ---------- L5: request size limits on every POST route ----------
+
+    [IntegrationFact]
+    public async Task Http_OversizedBodies_Return413_OnEveryPostRoute()
+    {
+        // The in-memory test server ignores [RequestSizeLimit]; Kestrel enforces it, so run this test on Kestrel.
+        await using var factory = CreateFactory().WithWebHostBuilder(b => b.UseSetting("Urls", "http://127.0.0.1:0"));
+        factory.UseKestrel(0);
+        factory.StartServer();
+        var client = factory.CreateClient();
+        // Expect: 100-continue lets the server refuse before the client uploads the body, as a real client should.
+        async Task<HttpResponseMessage> PostOversized(string path, int bytes)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, path)
+            {
+                Content = new StringContent("{\"text\":\"" + new string('a', bytes) + "\"}", System.Text.Encoding.UTF8, "application/json")
+            };
+            request.Headers.ExpectContinue = true;
+            return await client.SendAsync(request);
+        }
+
+        var lookup = await PostOversized("/lookup", 300 * 1024);
+        var domains = await PostOversized("/domains", 100 * 1024);
+        var solutions = await PostOversized($"/variants/{Guid.NewGuid()}/solutions", 1100 * 1024);
+        var ingest = await PostOversized("/ingest", 9 * 1024 * 1024);
+
+        lookup.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge);
+        domains.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge);
+        solutions.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge);
+        ingest.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge, "it was a 500 before Kestrel's rejection was mapped");
+    }
 }

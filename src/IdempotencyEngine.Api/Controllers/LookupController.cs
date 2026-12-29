@@ -9,6 +9,7 @@ namespace IdempotencyEngine.Api.Controllers;
 /// </summary>
 [ApiController]
 [Route("lookup")]
+[RequestSizeLimit(256 * 1024)] // text and context are 8,192 characters each; JSON escaping can use 6 bytes per character
 public class LookupController : ControllerBase
 {
     private readonly ILookupService _lookupService;

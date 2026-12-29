@@ -224,4 +224,30 @@ public class OnnxEmbeddingProviderTests
             NullLogger.Instance,
             readCounter: () => counter);
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task GenerateEmbeddingAsync_ManyParallelCalls_NeverExceedMaxConcurrentInferences(int limit)
+    {
+        using var provider = new OnnxEmbeddingProvider(
+            Options.Create(new EmbeddingOptions { MaxConcurrentInferences = limit }), CreateCpuFactory());
+
+        var tasks = Enumerable.Range(0, 16)
+            .Select(i => Task.Run(() => provider.GenerateEmbeddingAsync($"parallel request number {i} failed with a long error message")))
+            .ToArray();
+        await Task.WhenAll(tasks);
+
+        provider.PeakConcurrentInferences.Should().BeInRange(1, limit);
+        tasks.Should().OnlyContain(t => t.Result.Length == 384);
+    }
+
+    [Fact]
+    public void Constructor_MaxConcurrentInferencesBelowOne_Throws()
+    {
+        Action act = () => _ = new OnnxEmbeddingProvider(
+            Options.Create(new EmbeddingOptions { MaxConcurrentInferences = 0 }), CreateCpuFactory());
+
+        act.Should().Throw<ArgumentOutOfRangeException>().WithMessage("*MaxConcurrentInferences*");
+    }
 }

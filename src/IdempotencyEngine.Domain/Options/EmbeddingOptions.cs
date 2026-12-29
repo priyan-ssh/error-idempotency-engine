@@ -31,4 +31,12 @@ public class EmbeddingOptions
     /// </summary>
     [Range(1, 64)]
     public int MaxWindows { get; set; } = 8;
+
+    /// <summary>
+    /// Most model passes running at once across all requests. Each pass already uses up to
+    /// OnnxHardwareOptions.IntraOpThreads threads, so more would only oversubscribe the CPU;
+    /// further passes wait (and stop waiting when their request is cancelled).
+    /// </summary>
+    [Range(1, 64)]
+    public int MaxConcurrentInferences { get; set; } = 2;
 }

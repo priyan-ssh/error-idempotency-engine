@@ -22,6 +22,7 @@ public class SolutionsController : ControllerBase
     /// Records a solution for a variant with optional conditional supersede (POST /variants/{id}/solutions).
     /// </summary>
     [HttpPost("{id:guid}/solutions")]
+    [RequestSizeLimit(1024 * 1024)] // solution text is at most 65,536 characters; JSON escaping can use 6 bytes per character
     [ProducesResponseType(typeof(RecordSolutionResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
