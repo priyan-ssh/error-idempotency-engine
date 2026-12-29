@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: idempotency_postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: develop
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: dev
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dev -d develop"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    profiles: ["api"]
+    build:
+      context: .
+      dockerfile: src/IdempotencyEngine.Api/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5080:5080"
+    environment:
+      Urls: http://0.0.0.0:5080
+      AllowedHosts: "localhost;127.0.0.1;[::1];api"
+      ConnectionStrings__DefaultConnection: Host=postgres;Port=5432;Database=develop;Username=dev;Password=dev;
+      OnnxHardwareOptions__ExecutionProvider: CPU
+      OnnxHardwareOptions__DeviceType: CPU
+
+volumes:
+  pgdata:
