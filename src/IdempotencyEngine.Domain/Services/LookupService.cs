@@ -52,6 +52,11 @@ public class LookupService : ILookupService
             throw new DomainValidationException("Lookup text cannot be null or whitespace.");
         }
 
+        if (InputGuards.HasNul(request.Text) || InputGuards.HasNul(request.Domain) || InputGuards.HasNul(request.Kind))
+        {
+            throw new DomainValidationException($"Text, kind and domain {ValidationMessages.NulNotAllowed}");
+        }
+
         var kind = !string.IsNullOrWhiteSpace(request.Kind) ? request.Kind : "error";
         if (!AllowedKinds.Contains(kind))
         {

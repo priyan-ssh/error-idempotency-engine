@@ -132,4 +132,29 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
 
         response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
     }
+
+    // ---------- M2a: NUL bytes are rejected before anything is written ----------
+
+    [IntegrationFact]
+    public async Task Http_NulInNestedContextOrKey_Returns422_AndStoresNoSampleOfTheBatch()
+    {
+        await using var factory = CreateFactory();
+        var client = factory.CreateClient();
+        const string body = """
+            {"kind":"error","domain":"default","origin":"agent","samples":[
+              {"event_id":"evt-good","raw_text":"a valid error"},
+              {"event_id":"evt-nul-val","raw_text":"another error","context":{"outer":{"inner":"bad\u0000value"}}},
+              {"event_id":"evt-nul-key","raw_text":"third error","context":{"bad\u0000key":"v"}}]}
+            """;
+
+        var response = await client.PostAsync("/ingest", new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        var problem = await response.Content.ReadAsStringAsync();
+        problem.Should().Contain("Sample[1]").And.Contain("Sample[2]");
+        await using var conn = await _dataSource!.OpenConnectionAsync();
+        var stored = await conn.ExecuteScalarAsync<long>(
+            "SELECT count(*) FROM ProcessedIngests WHERE event_id IN ('evt-good','evt-nul-val','evt-nul-key')");
+        stored.Should().Be(0);
+    }
 }

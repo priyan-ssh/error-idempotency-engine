@@ -1,5 +1,6 @@
 using System.Data;
 using Dapper;
+using IdempotencyEngine.Domain.Constants;
 using IdempotencyEngine.Domain.Dtos;
 using IdempotencyEngine.Domain.Exceptions;
 using IdempotencyEngine.Domain.Interfaces;
@@ -27,6 +28,11 @@ public class SolutionService : ISolutionService
         if (request is null || string.IsNullOrWhiteSpace(request.Text))
         {
             throw new DomainValidationException("Solution text cannot be null or whitespace.");
+        }
+
+        if (InputGuards.HasNul(request.Text) || InputGuards.HasNul(request.RecordedBy) || InputGuards.HasNul(request.Reason))
+        {
+            throw new DomainValidationException($"Text, recorded_by and reason {ValidationMessages.NulNotAllowed}");
         }
 
         await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);

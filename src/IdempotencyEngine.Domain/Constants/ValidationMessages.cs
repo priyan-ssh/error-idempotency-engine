@@ -28,5 +28,7 @@ public static class ValidationMessages
     public const string ReasonTooLong = "Reason must be at most 2048 characters.";
     public const string DescriptionTooLong = "Description must be at most 1024 characters.";
     public const string ShapeVersionTooLong = "ShapeVersion must be at most 32 characters.";
+    public const string NulNotAllowed = "must not contain NUL (\\u0000) characters.";
+    public const string ContextHasNul = "Context keys and values must not contain NUL (\\u0000) characters.";
     public const string CollapsedCountOutOfRange = "CollapsedCount must be between 1 and 1000000000.";
 }

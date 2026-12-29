@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Dapper;
+using IdempotencyEngine.Domain.Constants;
 using IdempotencyEngine.Domain.Entities;
 using IdempotencyEngine.Domain.Exceptions;
 using IdempotencyEngine.Domain.Interfaces;
@@ -64,6 +65,11 @@ public class DomainRegistry : IDomainRegistry
         {
             throw new DomainValidationException(
                 "Domain name must match ^[a-z0-9][a-z0-9_-]{0,62}$ (lowercase alphanumeric, hyphen, underscore, max 63 chars).");
+        }
+
+        if (InputGuards.HasNul(description) || InputGuards.HasNul(shapeVersion))
+        {
+            throw new DomainValidationException($"Description and shape_version {ValidationMessages.NulNotAllowed}");
         }
 
         var resolvedVersion = string.IsNullOrWhiteSpace(shapeVersion) ? "v1" : shapeVersion.Trim();

@@ -467,4 +467,53 @@ public class IngestionServiceTests
 
         result.Samples![0].Outcome.Should().Be("new");
     }
+
+    [Theory]
+    [InlineData("raw_text")]
+    [InlineData("event_id")]
+    [InlineData("batch_id")]
+    [InlineData("rules_hash")]
+    [InlineData("shape_version")]
+    [InlineData("domain")]
+    public async Task IngestBatchAsync_NulByteInAnyField_IsRejectedBeforeAnyTransaction(string field)
+    {
+        var tx = new FakeTransactionHelper();
+        var service = CreateService(txHelper: tx);
+        const string bad = "has\0nul";
+        var request = new IngestBatchRequest(
+            field == "batch_id" ? bad : "b-nul",
+            "error",
+            field == "domain" ? bad : "default",
+            "agent",
+            field == "rules_hash" ? bad : null,
+            field == "shape_version" ? bad : "v1",
+            new[] { new IngestSample(field == "event_id" ? bad : "evt-nul", field == "raw_text" ? bad : "text") });
+
+        Func<Task> act = () => service.IngestBatchAsync(request);
+
+        await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
+        tx.TransactionCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task IngestBatchAsync_NulInContext_ReportsEveryBadSampleAndWritesNothing()
+    {
+        var tx = new FakeTransactionHelper();
+        var service = CreateService(txHelper: tx);
+        var nested = new Dictionary<string, object> { ["outer"] = new Dictionary<string, object> { ["inner"] = "bad\0value" } };
+        var badKey = new Dictionary<string, object> { ["bad\0key"] = "v" };
+        var request = new IngestBatchRequest("b-ctx", "error", "default", "agent", null, "v1", new[]
+        {
+            new IngestSample("evt-0", "first error", nested),
+            new IngestSample("evt-1", "second error", new Dictionary<string, object> { ["ok"] = "fine" }),
+            new IngestSample("evt-2", "third error", badKey),
+        });
+
+        Func<Task> act = () => service.IngestBatchAsync(request);
+
+        var ex = (await act.Should().ThrowAsync<DomainValidationException>()).Which;
+        ex.Errors.Should().HaveCount(2);
+        ex.Errors.Should().Contain(e => e.StartsWith("Sample[0]")).And.Contain(e => e.StartsWith("Sample[2]"));
+        tx.TransactionCalls.Should().Be(0);
+    }
 }

@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Globalization;
 using System.Text.Json;
+using IdempotencyEngine.Domain.Constants;
+using IdempotencyEngine.Domain.Exceptions;
 using IdempotencyEngine.Domain.Interfaces;
 
 namespace IdempotencyEngine.Domain.Services;
@@ -49,7 +51,7 @@ public class FingerprintGenerator : IFingerprintGenerator
             {
                 JsonValueKind.Object => CanonicalizeJsonObject(element),
                 JsonValueKind.Array => CanonicalizeJsonArray(element),
-                JsonValueKind.String => element.GetString(),
+                JsonValueKind.String => RejectNul(element.GetString()),
                 JsonValueKind.Number => element.GetRawText(),
                 JsonValueKind.True => "true",
                 JsonValueKind.False => "false",
@@ -63,7 +65,7 @@ public class FingerprintGenerator : IFingerprintGenerator
             var sorted = new SortedDictionary<string, object?>(StringComparer.Ordinal);
             foreach (DictionaryEntry entry in dict)
             {
-                var key = entry.Key?.ToString() ?? string.Empty;
+                var key = RejectNul(entry.Key?.ToString() ?? string.Empty)!;
                 sorted[key] = CanonicalizeValue(entry.Value);
             }
             return sorted;
@@ -71,7 +73,7 @@ public class FingerprintGenerator : IFingerprintGenerator
 
         if (value is string s)
         {
-            return s;
+            return RejectNul(s);
         }
 
         if (value is IEnumerable enumerable)
@@ -97,12 +99,16 @@ public class FingerprintGenerator : IFingerprintGenerator
         return value.ToString();
     }
 
+    // Checked on decoded strings: the serializer escapes NUL as \u0000, which a text search can't tell apart from a literal backslash.
+    private static string? RejectNul(string? value) =>
+        InputGuards.HasNul(value) ? throw new DomainValidationException(ValidationMessages.ContextHasNul) : value;
+
     private static SortedDictionary<string, object?> CanonicalizeJsonObject(JsonElement element)
     {
         var sorted = new SortedDictionary<string, object?>(StringComparer.Ordinal);
         foreach (var prop in element.EnumerateObject())
         {
-            sorted[prop.Name] = CanonicalizeValue(prop.Value);
+            sorted[RejectNul(prop.Name)!] = CanonicalizeValue(prop.Value);
         }
         return sorted;
     }

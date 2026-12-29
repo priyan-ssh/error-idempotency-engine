@@ -97,6 +97,8 @@ public class IngestionService : IIngestionService
 
         var compositeGroups = new Dictionary<string, (string ShapeTemplate, string ShapeHash, List<(int Index, IngestSample Sample, string ContextCanonical, string ContextFingerprint)> Samples)>(StringComparer.Ordinal);
 
+        // Every remaining input check happens here, before any write; all bad samples are reported together.
+        var contextErrors = new List<string>();
         long batchChars = 0;
         for (int i = 0; i < request.Samples.Count; i++)
         {
@@ -106,16 +108,28 @@ public class IngestionService : IIngestionService
             var groupKey = $"{kind}:{domain}:{shapeHash}:{shapeVersion}";
 
             var ctxDict = sample.Context != null ? new Dictionary<string, object>(sample.Context) : new Dictionary<string, object>();
-            var (contextCanonical, contextFingerprint) = _fingerprintGenerator.ComputeCanonicalAndFingerprint(ctxDict);
+            string contextCanonical, contextFingerprint;
+            try
+            {
+                (contextCanonical, contextFingerprint) = _fingerprintGenerator.ComputeCanonicalAndFingerprint(ctxDict);
+            }
+            catch (DomainValidationException ex)
+            {
+                contextErrors.Add($"Sample[{i}]: {ex.Message}");
+                continue;
+            }
+
             if (contextCanonical.Length > InputLimits.MaxContextLength)
             {
-                throw new DomainValidationException($"Sample[{i}]: {ValidationMessages.ContextTooLong}");
+                contextErrors.Add($"Sample[{i}]: {ValidationMessages.ContextTooLong}");
+                continue;
             }
 
             batchChars += sample.RawText.Length + contextCanonical.Length;
             if (batchChars > InputLimits.MaxBatchChars)
             {
-                throw new DomainValidationException(ValidationMessages.BatchTooLarge);
+                contextErrors.Add(ValidationMessages.BatchTooLarge);
+                break;
             }
 
             if (!compositeGroups.TryGetValue(groupKey, out var group))
@@ -124,6 +138,11 @@ public class IngestionService : IIngestionService
                 compositeGroups[groupKey] = group;
             }
             group.Samples.Add((i, sample, contextCanonical, contextFingerprint));
+        }
+
+        if (contextErrors.Count > 0)
+        {
+            throw new DomainValidationException(contextErrors);
         }
 
         Guid? lastResolvedAnchorId = null;
@@ -274,6 +293,14 @@ public class IngestionService : IIngestionService
 
         var errors = new List<string>();
 
+        foreach (var (name, value) in new[] { ("BatchId", request.BatchId), ("RulesHash", request.RulesHash), ("ShapeVersion", request.ShapeVersion), ("Domain", request.Domain) })
+        {
+            if (InputGuards.HasNul(value))
+            {
+                errors.Add($"{name} {ValidationMessages.NulNotAllowed}");
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(request.Kind))
         {
             errors.Add(ValidationMessages.KindIsRequired);
@@ -328,6 +355,10 @@ public class IngestionService : IIngestionService
                 {
                     errors.Add($"Sample[{i}]: {ValidationMessages.EventIdTooLong}");
                 }
+                else if (InputGuards.HasNul(sample.EventId))
+                {
+                    errors.Add($"Sample[{i}]: EventId {ValidationMessages.NulNotAllowed}");
+                }
 
                 if (string.IsNullOrWhiteSpace(sample.RawText))
                 {
@@ -336,6 +367,10 @@ public class IngestionService : IIngestionService
                 else if (sample.RawText.Length > 8192)
                 {
                     errors.Add($"Sample[{i}]: {ValidationMessages.RawTextLengthExceeded}");
+                }
+                else if (InputGuards.HasNul(sample.RawText))
+                {
+                    errors.Add($"Sample[{i}]: RawText {ValidationMessages.NulNotAllowed}");
                 }
 
                 if (sample.CollapsedCount < 1 || sample.CollapsedCount > InputLimits.MaxCollapsedCount)

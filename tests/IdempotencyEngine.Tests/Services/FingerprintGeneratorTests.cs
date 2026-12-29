@@ -157,4 +157,28 @@ public class FingerprintGeneratorTests
         r1.Canonical.Should().Be(r2.Canonical);
         r1.Fingerprint.Should().Be(r2.Fingerprint);
     }
+
+    [Theory]
+    [InlineData("{\"outer\":{\"inner\":\"bad\\u0000value\"}}")]
+    [InlineData("{\"bad\\u0000key\":\"v\"}")]
+    [InlineData("{\"list\":[\"ok\",\"bad\\u0000item\"]}")]
+    public void ComputeCanonicalAndFingerprint_NulAnywhereInJsonContext_Throws(string json)
+    {
+        var context = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object>>(json)!;
+
+        Action act = () => new FingerprintGenerator().ComputeCanonicalAndFingerprint(context);
+
+        act.Should().Throw<IdempotencyEngine.Domain.Exceptions.DomainValidationException>();
+    }
+
+    [Fact]
+    public void ComputeCanonicalAndFingerprint_LiteralBackslashUText_IsAccepted()
+    {
+        // The six characters \u0000 typed as text are not a NUL byte.
+        var context = new Dictionary<string, object> { ["path"] = "C:\\u0000\\file" };
+
+        var (canonical, _) = new FingerprintGenerator().ComputeCanonicalAndFingerprint(context);
+
+        canonical.Should().Contain("u0000");
+    }
 }

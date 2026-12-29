@@ -1,4 +1,5 @@
 using FluentAssertions;
+using IdempotencyEngine.Domain.Exceptions;
 using IdempotencyEngine.Domain.Dtos;
 using IdempotencyEngine.Domain.Entities;
 using IdempotencyEngine.Domain.Interfaces;
@@ -156,5 +157,18 @@ public class LookupServiceTests
         result.Found.Should().BeFalse();
         result.AnchorId.Should().BeNull();
         result.Solution.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task LookupAsync_NulInTextOrContext_IsRejected()
+    {
+        var service = CreateService(new FakeIncidentReadRepo(), new FakeVariantReadRepo());
+
+        Func<Task> badText = () => service.LookupAsync(new LookupRequest("error", "default", "bad\0text", null));
+        Func<Task> badContext = () => service.LookupAsync(new LookupRequest("error", "default", "text",
+            new Dictionary<string, object> { ["k"] = "bad\0value" }));
+
+        await badText.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
+        await badContext.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
     }
 }
