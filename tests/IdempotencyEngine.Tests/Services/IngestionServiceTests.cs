@@ -563,7 +563,7 @@ public class IngestionServiceTests
 
         Func<Task> act = () => service.IngestBatchAsync(request);
 
-        await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
+        await act.Should().ThrowAsync<DomainValidationException>();
         tx.TransactionCalls.Should().Be(0);
     }
 
@@ -586,6 +586,34 @@ public class IngestionServiceTests
         var ex = (await act.Should().ThrowAsync<DomainValidationException>()).Which;
         ex.Errors.Should().HaveCount(2);
         ex.Errors.Should().Contain(e => e.StartsWith("Sample[0]")).And.Contain(e => e.StartsWith("Sample[2]"));
+        tx.TransactionCalls.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("domain", "abc\n")]
+    [InlineData("domain", "Upper")]
+    [InlineData("domain", "has space")]
+    [InlineData("batch_id", "line\nbreak")]
+    [InlineData("rules_hash", "esc\u001b[31m")]
+    [InlineData("batch_id", "129")]
+    [InlineData("rules_hash", "129")]
+    [InlineData("shape_version", "33")]
+    public async Task IngestBatchAsync_BadIdentifierFormatOrLength_IsRejectedBeforeAnyLookup(string field, string value)
+    {
+        var tx = new FakeTransactionHelper();
+        var registry = new FakeDomainRegistry();
+        var service = CreateService(domainRegistry: registry, txHelper: tx);
+        string Resolve(string f, string fallback) =>
+            field != f ? fallback : int.TryParse(value, out var n) ? new string('x', n) : value;
+        var request = new IngestBatchRequest(
+            Resolve("batch_id", "b-ok"), "error", Resolve("domain", "default"), "agent",
+            field == "rules_hash" ? Resolve("rules_hash", "") : null,
+            Resolve("shape_version", "v1"),
+            new[] { new IngestSample("evt-id", "text") });
+
+        Func<Task> act = () => service.IngestBatchAsync(request);
+
+        await act.Should().ThrowAsync<DomainValidationException>();
         tx.TransactionCalls.Should().Be(0);
     }
 }

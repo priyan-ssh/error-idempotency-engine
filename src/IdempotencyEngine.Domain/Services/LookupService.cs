@@ -64,6 +64,10 @@ public class LookupService : ILookupService
         }
 
         var domain = !string.IsNullOrWhiteSpace(request.Domain) ? request.Domain : "default";
+        if (!InputGuards.IsValidDomainName(domain))
+        {
+            throw new DomainValidationException(ValidationMessages.InvalidDomainName);
+        }
 
         var domainItem = await _domainRegistry.GetDomainAsync(domain, ct).ConfigureAwait(false);
         if (domainItem == null)

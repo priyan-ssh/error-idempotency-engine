@@ -355,11 +355,17 @@ public class IngestionService : IIngestionService
 
         var errors = new List<string>();
 
-        foreach (var (name, value) in new[] { ("BatchId", request.BatchId), ("RulesHash", request.RulesHash), ("ShapeVersion", request.ShapeVersion), ("Domain", request.Domain) })
+        // Client tags are only compared and logged, but they must be bounded and free of control characters.
+        foreach (var (name, value, max) in new[]
         {
-            if (InputGuards.HasNul(value))
+            ("BatchId", request.BatchId, InputLimits.MaxClientTagLength),
+            ("RulesHash", request.RulesHash, InputLimits.MaxClientTagLength),
+            ("ShapeVersion", request.ShapeVersion, InputLimits.MaxShapeVersionLength),
+        })
+        {
+            if (value is not null && (value.Length > max || InputGuards.HasControlChars(value)))
             {
-                errors.Add($"{name} {ValidationMessages.NulNotAllowed}");
+                errors.Add($"{name} must be at most {max} characters with no control characters.");
             }
         }
 
@@ -375,6 +381,10 @@ public class IngestionService : IIngestionService
         if (string.IsNullOrWhiteSpace(request.Domain))
         {
             errors.Add(ValidationMessages.DomainIsRequired);
+        }
+        else if (!InputGuards.IsValidDomainName(request.Domain))
+        {
+            errors.Add(ValidationMessages.InvalidDomainName);
         }
 
         if (string.IsNullOrWhiteSpace(request.Origin))

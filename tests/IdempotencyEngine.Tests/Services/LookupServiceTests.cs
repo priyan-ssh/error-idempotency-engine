@@ -171,4 +171,16 @@ public class LookupServiceTests
         await badText.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
         await badContext.Should().ThrowAsync<DomainValidationException>().WithMessage("*NUL*");
     }
+
+    [Theory]
+    [InlineData("abc\n")]
+    [InlineData("Not A Domain")]
+    public async Task LookupAsync_BadDomainFormat_IsRejected(string domain)
+    {
+        var service = CreateService(new FakeIncidentReadRepo(), new FakeVariantReadRepo());
+
+        Func<Task> act = () => service.LookupAsync(new LookupRequest("error", domain, "text", null));
+
+        await act.Should().ThrowAsync<DomainValidationException>().WithMessage("*Domain must be*");
+    }
 }

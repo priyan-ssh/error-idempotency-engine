@@ -424,4 +424,34 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
         var after = await ingest.IngestBatchAsync(Batch(new IngestSample("evt-old-3", "pre-004 variant", context)));
         after.Samples![0].Should().Match<IngestSampleResult>(s => s.Outcome == "hit" && s.VariantId == variantId);
     }
+
+    // ---------- L2 and L3: identifier formats and lengths ----------
+
+    [IntegrationFact]
+    public async Task Http_BadDomainNameOrShapeVersion_Returns422_AndCreatesNothing()
+    {
+        await using var factory = CreateFactory();
+        var client = factory.CreateClient();
+
+        var newline = await client.PostAsJsonAsync("/domains", new { name = "abc\n" });
+        var badVersion = await client.PostAsJsonAsync("/domains", new { name = "goodname", shape_version = "V 1" });
+        var longDomainIngest = await client.PostAsJsonAsync("/ingest", new
+        {
+            kind = "error", domain = new string('d', 64), origin = "agent",
+            samples = new[] { new { event_id = "evt-longdom", raw_text = "text" } }
+        });
+        var badRulesHash = await client.PostAsJsonAsync("/ingest", new
+        {
+            kind = "error", domain = "default", origin = "agent", rules_hash = "fake\nlog line",
+            samples = new[] { new { event_id = "evt-rules", raw_text = "text" } }
+        });
+
+        foreach (var response in new[] { newline, badVersion, longDomainIngest, badRulesHash })
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        }
+
+        await using var conn = await _dataSource!.OpenConnectionAsync();
+        (await conn.ExecuteScalarAsync<long>("SELECT count(*) FROM Domains WHERE name LIKE 'abc%' OR name = 'goodname'")).Should().Be(0);
+    }
 }

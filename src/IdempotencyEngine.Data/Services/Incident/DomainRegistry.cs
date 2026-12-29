@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Dapper;
 using IdempotencyEngine.Domain.Constants;
 using IdempotencyEngine.Domain.Entities;
@@ -13,11 +12,6 @@ namespace IdempotencyEngine.Data.Services.Incident;
 /// </summary>
 public class DomainRegistry : IDomainRegistry
 {
-    private static readonly Regex ValidDomainNameRegex = new(
-        @"^[a-z0-9][a-z0-9_-]{0,62}$",
-        RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(50));
-
     private readonly NpgsqlDataSource _dataSource;
 
     public DomainRegistry(NpgsqlDataSource dataSource)
@@ -61,18 +55,21 @@ public class DomainRegistry : IDomainRegistry
 
     public async Task<DomainItem> CreateDomainAsync(string name, string? description, string shapeVersion = "v1", CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(name) || !ValidDomainNameRegex.IsMatch(name))
+        if (!InputGuards.IsValidDomainName(name))
         {
-            throw new DomainValidationException(
-                "Domain name must match ^[a-z0-9][a-z0-9_-]{0,62}$ (lowercase alphanumeric, hyphen, underscore, max 63 chars).");
+            throw new DomainValidationException(ValidationMessages.InvalidDomainName);
         }
 
-        if (InputGuards.HasNul(description) || InputGuards.HasNul(shapeVersion))
+        if (InputGuards.HasNul(description))
         {
-            throw new DomainValidationException($"Description and shape_version {ValidationMessages.NulNotAllowed}");
+            throw new DomainValidationException($"Description {ValidationMessages.NulNotAllowed}");
         }
 
-        var resolvedVersion = string.IsNullOrWhiteSpace(shapeVersion) ? "v1" : shapeVersion.Trim();
+        var resolvedVersion = string.IsNullOrWhiteSpace(shapeVersion) ? "v1" : shapeVersion;
+        if (!InputGuards.IsValidShapeVersion(resolvedVersion))
+        {
+            throw new DomainValidationException(ValidationMessages.InvalidShapeVersion);
+        }
 
         const string sql = """
             INSERT INTO Domains (name, description, shape_version)

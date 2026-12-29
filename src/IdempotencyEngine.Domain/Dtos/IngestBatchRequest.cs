@@ -4,6 +4,7 @@ using IdempotencyEngine.Domain.Constants;
 namespace IdempotencyEngine.Domain.Dtos;
 
 public record IngestBatchRequest(
+    [MaxLength(InputLimits.MaxClientTagLength, ErrorMessage = "BatchId " + ValidationMessages.ClientTagInvalid)]
     string? BatchId,
 
     [Required(ErrorMessage = ValidationMessages.KindIsRequired)]
@@ -11,13 +12,17 @@ public record IngestBatchRequest(
     string? Kind,
 
     [Required(ErrorMessage = ValidationMessages.DomainIsRequired)]
+    [MaxLength(InputLimits.MaxDomainNameLength, ErrorMessage = ValidationMessages.InvalidDomainName)]
     string? Domain,
 
     [Required(ErrorMessage = ValidationMessages.OriginIsRequired)]
     [AllowedValues("watcher", "agent", "human", "dashboard", ErrorMessage = ValidationMessages.InvalidOrigin)]
     string? Origin,
 
+    [MaxLength(InputLimits.MaxClientTagLength, ErrorMessage = "RulesHash " + ValidationMessages.ClientTagInvalid)]
     string? RulesHash,
+
+    [MaxLength(InputLimits.MaxShapeVersionLength, ErrorMessage = ValidationMessages.ShapeVersionTooLong)]
     string? ShapeVersion,
 
     [Required(ErrorMessage = ValidationMessages.SamplesCollectionCannotBeNull)]
