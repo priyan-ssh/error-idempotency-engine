@@ -63,9 +63,12 @@ if [ "${CPU_ONLY}" -eq 0 ]; then
 # ------------------------------------------------------------------------------
 NPU_VERSION="1.38.0.20260910-34487311128"
 NPU_URL="https://github.com/intel/linux-npu-driver/releases/download/v1.38.0/linux-npu-driver-v1.38.0.20260910-34487311128-ubuntu2404.tar.gz"
+# SHA-256 published by GitHub for this release asset; the libraries extracted from it are loaded into the API process.
+NPU_SHA256="1efcd4b60c22abee751d8f2705962cbcc2a569de45c7e0e670cf08afbfcdc1d2"
 
 echo "--> [2/3] Downloading Intel NPU standalone graph compiler (v1.38.0)..."
 curl -fsSL "${NPU_URL}" -o "${TMP_DIR}/intel-npu.tar.gz"
+echo "${NPU_SHA256}  ${TMP_DIR}/intel-npu.tar.gz" | sha256sum -c --quiet -
 
 cd "${TMP_DIR}"
 tar -xf intel-npu.tar.gz
