@@ -120,7 +120,7 @@ public sealed class Phase5IntegrationTests : IAsyncLifetime
     [IntegrationFact]
     public async Task Http_NulByteAndOversizedInput_Return422()
     {
-        await using var factory = CreateFactory();
+        await using var factory = CreateFactory(new IdempotencyEngine.Tests.Mocks.MockEmbeddingProvider());
         var client = factory.CreateClient();
 
         var nul = await client.PostAsJsonAsync("/ingest", new
@@ -296,7 +296,7 @@ public sealed class Phase5IntegrationTests : IAsyncLifetime
         badNameResp.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
     }
 
-    [IntegrationFact]
+    [IntegrationFact(RequiresModel = true)]
     public async Task SolutionsEndpoint_SupersedeConcurrencyAndEndToEndCurlFlow()
     {
         await using var factory = CreateFactory(); // Uses real CPU ONNX provider!

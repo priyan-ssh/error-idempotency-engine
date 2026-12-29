@@ -25,7 +25,7 @@ public class OnnxEmbeddingProviderTests
         return dot / (Math.Sqrt(normA) * Math.Sqrt(normB));
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_WithValidText_Returns384DimensionUnitVector()
     {
         using var provider = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -37,7 +37,7 @@ public class OnnxEmbeddingProviderTests
         norm.Should().BeApproximately(1.0, 1e-4);
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_WithNullOrEmpty_ThrowsArgumentException()
     {
         using var provider = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -49,7 +49,7 @@ public class OnnxEmbeddingProviderTests
         await actWhitespace.Should().ThrowAsync<ArgumentException>();
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_LongTextsDifferingOnlyPastOneWindow_ProduceDifferentVectors()
     {
         using var provider = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -65,7 +65,7 @@ public class OnnxEmbeddingProviderTests
     // "error" is a single WordPiece token, so N repetitions are exactly N tokens.
     private static string Tokens(int n) => string.Concat(Enumerable.Repeat("error ", n));
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_ExactlyOneWindow_MatchesAWiderSinglePass()
     {
         using var narrow = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -77,7 +77,7 @@ public class OnnxEmbeddingProviderTests
         CosineSimilarity(a, b).Should().BeGreaterThanOrEqualTo(0.999);
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_OneTokenOverTheWindow_StaysUnitLengthAndCloseToASinglePass()
     {
         using var narrow = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -90,7 +90,7 @@ public class OnnxEmbeddingProviderTests
         CosineSimilarity(a, b).Should().BeGreaterThanOrEqualTo(0.9);
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_WindowCap_IgnoresTextBeyondItButNeverFails()
     {
         var prefix = Tokens(300);
@@ -131,7 +131,7 @@ public class OnnxEmbeddingProviderTests
         missingVocab.Should().Throw<FileNotFoundException>();
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateEmbeddingAsync_Determinism_TwoProvidersProduceIdenticalOutput()
     {
         using var p1 = new OnnxEmbeddingProvider(Options.Create(new EmbeddingOptions()), CreateCpuFactory());
@@ -144,7 +144,7 @@ public class OnnxEmbeddingProviderTests
         v1.Should().Equal(v2);
     }
 
-    [Fact]
+    [RequiresModelFact]
     public async Task GenerateBatchEmbeddingsAsync_GoldenReference_MatchesSentenceTransformersWithinTolerance()
     {
         var fixturePath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "golden_embeddings.json");
@@ -225,7 +225,7 @@ public class OnnxEmbeddingProviderTests
             readCounter: () => counter);
     }
 
-    [Theory]
+    [RequiresModelTheory]
     [InlineData(1)]
     [InlineData(2)]
     public async Task GenerateEmbeddingAsync_ManyParallelCalls_NeverExceedMaxConcurrentInferences(int limit)

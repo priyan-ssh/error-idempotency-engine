@@ -136,6 +136,11 @@ public sealed class Phase7IntegrationTests : IAsyncLifetime
                     ["OnnxHardwareOptions:ExecutionProvider"] = "CPU"
                 });
             });
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IEmbeddingProvider>();
+                services.AddSingleton<IEmbeddingProvider>(new MockEmbeddingProvider());
+            });
         });
 
         using var client = factory.CreateClient();

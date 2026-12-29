@@ -486,4 +486,48 @@ public sealed class ReviewFixesIntegrationTests : IAsyncLifetime
         solutions.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge);
         ingest.StatusCode.Should().Be(HttpStatusCode.RequestEntityTooLarge, "it was a 500 before Kestrel's rejection was mapped");
     }
+
+    // ---------- L8: a real deadlock is retried by the transaction manager ----------
+
+    [IntegrationFact]
+    public async Task TransactionManager_RealDeadlock_IsRetried_AndBothWritesLandExactlyOnce()
+    {
+        var ingest = CreateIngestion();
+        var seeded = await ingest.IngestBatchAsync(Batch(
+            new IngestSample("evt-dl-1", "deadlock probe", new Dictionary<string, object> { ["n"] = "1" }),
+            new IngestSample("evt-dl-2", "deadlock probe", new Dictionary<string, object> { ["n"] = "2" })));
+        var v1 = seeded.Samples![0].VariantId!.Value;
+        var v2 = seeded.Samples[1].VariantId!.Value;
+
+        var manager = new PostgresTransactionManager(_dataSource!);
+        var firstLocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondLocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attemptsA = 0, attemptsB = 0;
+
+        // Each side locks one row, waits (first attempt only) until the other has locked the other row, then
+        // asks for it: Postgres detects the cycle and aborts one side with 40P01, which the manager retries.
+        Task<bool> Side(Guid first, Guid second, TaskCompletionSource mine, TaskCompletionSource theirs, Func<int> nextAttempt) =>
+            manager.ExecuteInTransactionAsync(async ctx =>
+            {
+                var attempt = nextAttempt();
+                await ctx.IncrementVariantOccurrenceCountAsync(first, 1, false, CancellationToken.None);
+                if (attempt == 1)
+                {
+                    mine.TrySetResult();
+                    await theirs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                await ctx.IncrementVariantOccurrenceCountAsync(second, 1, false, CancellationToken.None);
+                return true;
+            }, CancellationToken.None);
+
+        var a = Side(v1, v2, firstLocked, secondLocked, () => Interlocked.Increment(ref attemptsA));
+        var b = Side(v2, v1, secondLocked, firstLocked, () => Interlocked.Increment(ref attemptsB));
+        await Task.WhenAll(a, b).WaitAsync(TimeSpan.FromSeconds(30));
+
+        (attemptsA + attemptsB).Should().Be(3, "exactly one side was chosen as the deadlock victim and retried once");
+        await using var conn = await _dataSource!.OpenConnectionAsync();
+        var counts = (await conn.QueryAsync<long>(
+            "SELECT occurrence_count FROM IncidentVariants WHERE id IN (@V1, @V2)", new { V1 = v1, V2 = v2 })).ToList();
+        counts.Should().Equal(3, 3); // 1 from seeding + 1 from each side; the victim's first attempt was rolled back
+    }
 }
